@@ -24,6 +24,8 @@ final class CameraViewModel: ObservableObject {
     let liveViewFeed = LiveViewFeed()
     /// Whether live view is running. Changes rarely, so it stays here where the toolbar can see it.
     @Published private(set) var isLiveViewOn = false
+    /// Set while any disk a shot touches is running low. See `refreshDiskSpace`.
+    @Published private(set) var diskWarning: DiskSpace.Warning?
 
     /// False if the gphoto2 CLI isn't installed — the UI shows setup instructions instead of
     /// silently sitting on "waiting for camera".
@@ -48,6 +50,18 @@ final class CameraViewModel: ObservableObject {
         // believes it is already on does nothing, leaving the panel dark and focus drive dead.
         model.onSetLiveView = { [weak self] on in self?.setLiveView(on) }
         model.onRestartLiveView = { [weak self] in self?.restartLiveView() }
+        // A stack writes its JPEG frames and merged TIFF to the project, and decodes every frame
+        // into scratch on this Mac's disk — about 120 MB a frame there, which is the larger share.
+        model.requireRoom = { [weak self] frames in
+            guard let self else { return }
+            let folder = CaptureLocation.directory
+            try await self.requireRoom("this \(frames)-frame focus stack") { _ in [
+                .init(location: folder, bytes: Int64(frames) * DiskSpace.stackFrameBytes
+                                               + DiskSpace.fullResolutionImageBytes),
+                .init(location: DiskSpaceProbe.localScratch,
+                      bytes: Int64(frames) * DiskSpace.fullResolutionImageBytes),
+            ] }
+        }
         return model
     }()
 
@@ -68,6 +82,15 @@ final class CameraViewModel: ObservableObject {
 
     init() {
         loadExistingCaptures()
+        // Polled as well as checked after each shot: bracket and timelapse frames never reach
+        // `handleNewCapture`, other apps fill disks too, and a backup drive can be plugged in or
+        // filled from elsewhere at any time. A volume query is cheap; a minute's lag is not.
+        Task { [weak self] in
+            while !Task.isCancelled {
+                self?.refreshDiskSpace()
+                try? await Task.sleep(nanoseconds: Self.diskSpaceInterval)
+            }
+        }
         Task { [weak self] in
             guard let session = self?.session else { return }
             for await message in session.progressStream() {
@@ -208,6 +231,47 @@ final class CameraViewModel: ObservableObject {
         lastCaptureURL = url
         captureCount += 1
         statusText = "Captured \(url.lastPathComponent)"
+        refreshDiskSpace()
+    }
+
+    // MARK: - Disk space
+
+    private static let diskSpaceInterval: UInt64 = 30_000_000_000
+    /// Typical size of one release in this project, re-measured with every check.
+    private var bytesPerShot = DiskSpace.defaultBytesPerShot
+    private var diskCheckRunning = false
+
+    /// Re-reads free space on every disk a shot touches and publishes a warning if any is low.
+    /// Runs off the main actor (a sleeping USB drive can stall a volume query), and never overlaps
+    /// itself — a burst of arriving frames asks many times and needs only one answer.
+    func refreshDiskSpace() {
+        guard !diskCheckRunning else { return }
+        diskCheckRunning = true
+        let folder = CaptureLocation.directory
+        let recent = Array(captures.suffix(40))
+        let backups = BackupSettings.load()
+        Task {
+            let (perShot, warning) = await Task.detached(priority: .utility) { () -> (Int64, DiskSpace.Warning?) in
+                let perShot = DiskSpaceProbe.bytesPerShot(recentCaptures: recent, in: folder)
+                let volumes = DiskSpaceProbe.survey(captureFolder: folder, backups: backups)
+                return (perShot, DiskSpace.warning(for: volumes, bytesPerShot: perShot))
+            }.value
+            diskCheckRunning = false
+            bytesPerShot = perShot
+            guard warning != diskWarning else { return }
+            FileHandle.appendLog("disk space: \(warning.map { "\($0.level): \($0.message)" } ?? "all disks fine")")
+            diskWarning = warning
+        }
+    }
+
+    /// Throws, with the reason, if a job won't fit. Checked before starting rather than discovered
+    /// part-way: a timelapse that runs out of disk at frame 250 of 300 has lost the evening.
+    private func requireRoom(_ job: String,
+                             _ needs: @escaping @Sendable (Int64) -> [DiskSpaceProbe.Need]) async throws {
+        let perShot = bytesPerShot
+        try await Task.detached(priority: .userInitiated) {
+            try DiskSpaceProbe.requireRoom(for: job, needs: needs(perShot))
+        }.value
     }
 
     /// Puts a freshly merged focus stack into the gallery. The bracket's own frames never appear —
@@ -228,6 +292,7 @@ final class CameraViewModel: ObservableObject {
         }
         lastCaptureURL = url
         statusText = "Merged focus stack \(url.lastPathComponent)"
+        refreshDiskSpace()
     }
 
     // MARK: - Gallery actions
@@ -363,6 +428,8 @@ final class CameraViewModel: ObservableObject {
         errorMessage = nil
         statusText = "Switched to \(url.lastPathComponent)"
         loadExistingCaptures()
+        // A new project can be on a different disk entirely.
+        refreshDiskSpace()
 
         // Deliberately NOT routed through `run`: its isBusy guard silently *discarded* the repoint
         // whenever a connect/capture was in flight — the gallery showed the new project while every
@@ -496,6 +563,13 @@ final class CameraViewModel: ObservableObject {
                 self.clearOperation()
             } }
             do {
+                // Every frame is a RAW plus, once developed, a full-resolution 16-bit TIFF — about
+                // 150 MB a frame together, so 300 frames is the better part of 50 GB.
+                let folder = CaptureLocation.directory
+                try await self.requireRoom("a \(count)-frame timelapse") { perShot in
+                    [.init(location: folder,
+                           bytes: Int64(count) * (perShot + DiskSpace.fullResolutionImageBytes))]
+                }
                 let started = Date()
                 let result = try await session.captureTimelapse(
                     intervalSeconds: interval, frameCount: count, highestISO: ceiling,
@@ -580,6 +654,12 @@ final class CameraViewModel: ObservableObject {
         currentJob = Task {
             defer { Task { @MainActor in self.isBusy = false; self.clearOperation() } }
             do {
+                // The bracket's length is decided as it shoots, so plan for its longest.
+                let folder = CaptureLocation.directory
+                try await self.requireRoom("an HDR bracket") { perShot in
+                    [.init(location: folder, bytes: Int64(HDRAutoBracket.maximumFrames) * perShot
+                                                    + DiskSpace.fullResolutionImageBytes)]
+                }
                 let report: @Sendable (String) -> Void = { message in
                     Task { @MainActor [weak self] in
                         self?.statusText = message
@@ -655,6 +735,17 @@ final class CameraViewModel: ObservableObject {
             // two independent tasks have no ordering guarantee, so the capture could otherwise
             // reach the camera while the preview loop was still pulling frames.
             if wasLive { await self.session.stopLiveView() }
+            // Only once a disk is already critical: the monitor has it covered otherwise, and this
+            // is the one path where a few milliseconds of shutter lag would be felt. A full disk
+            // refuses the app shutter rather than taking a shot with nowhere to go. (The body's
+            // own shutter can't be refused; the banner is all that can be done for that.)
+            if (self.diskWarning?.level ?? .ok) >= .critical {
+                let folder = CaptureLocation.directory
+                try await self.requireRoom("this shot") { perShot in
+                    [.init(location: folder, bytes: perShot),
+                     .init(location: DiskSpaceProbe.localScratch, bytes: perShot)]
+                }
+            }
             // Fire the shutter; the downloaded frame arrives asynchronously via the capture stream
             // (handleNewCapture), the same path camera-shutter shots take.
             try await self.session.capture()

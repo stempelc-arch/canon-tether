@@ -1448,6 +1448,26 @@ an existing one), and attached at write time to merged TIFFs. Three traps found 
 Credit is embedded **before** the capture is yielded to the gallery: the embed swaps in a new file,
 and a Finder tag written to the old inode in between (a quick F, or the focus verdict) would vanish.
 
+## Low disk warning (2026-10-16)
+
+`DiskSpace` (Core, unit-tested) turns free bytes into **shots left**, measured from the project's own
+recent shots (median per release, RAW+JPEG summed; 30 MB until there are shots to measure — this
+project measures 23 MB). 1 GB is always held in reserve. Low below 300 shots or 5 GB, critical below
+50 or 2 GB, full below one shot. `DiskSpaceProbe` (Lib) surveys every disk a frame touches — capture
+folder, this Mac's disk (staging and stack scratch live there whatever the project is), each
+*mounted* backup — once each, and `CameraViewModel.refreshDiskSpace` publishes a banner. It runs
+every 30 s and after every shot: bracket and timelapse frames never reach `handleNewCapture`.
+
+Jobs **refuse to start** if they can't fit, rather than failing part-way: timelapse (frames × (RAW +
+developed 16-bit TIFF) — ~150 MB a frame, 300 frames ≈ 45 GB), HDR (9 frames, its maximum, + TIFF),
+focus stack (JPEG frames + TIFF on the project, plus ~120 MB a frame of decode scratch on this Mac).
+The app shutter only re-checks once a disk is already critical, to keep shutter lag off the normal
+path; the body's shutter can't be refused, so for that the banner is all there is.
+
+**`volumeAvailableCapacityForImportantUsage` reads ZERO on non-boot volumes** — measured on an empty
+APFS disk image, which reported "Zero KB free". Trusting it would have put every backup drive in a
+"Disk full" banner. Take the max of it and `volumeAvailableCapacity`.
+
 ## Backup: every capture to more than one disk (2026-09-28)
 
 Until this, a frame landed in exactly one folder on one drive — and on a tethered shoot the camera

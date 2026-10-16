@@ -57,6 +57,9 @@ final class FocusStackModel: ObservableObject {
     /// The merged image is the *only* part of a bracket the photographer reviews, so this is how a
     /// focus stack becomes a capture as far as the rest of the app is concerned.
     var onStackMerged: ((URL) -> Void)?
+    /// Throws if the disks can't hold a bracket of this many frames and its merge. Set by the owner,
+    /// which knows the project folder and how big shots run.
+    var requireRoom: ((Int) async throws -> Void)?
 
     // MARK: - Ranging
 
@@ -690,9 +693,11 @@ final class FocusStackModel: ObservableObject {
         let settle = plan.settleSeconds
         let asJPEG = captureAsJPEG
 
+        let requireRoom = self.requireRoom
         bracketTask = Task { [session] in
             var shouldMerge = false
             do {
+                try await requireRoom?(plan.frameCount)
                 // A marked range is only meaningful if the bracket actually *starts* at its near
                 // mark. Focus may be anywhere after racking around, so walk it there first.
                 if let start = startMark {

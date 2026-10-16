@@ -268,6 +268,9 @@ public struct ContentView: View {
             if !viewModel.isConnected {
                 ReconnectBanner(status: viewModel.statusText)
             }
+            if let warning = viewModel.diskWarning {
+                DiskSpaceBanner(warning: warning)
+            }
 
             PreviewCanvas(url: url, isConnected: viewModel.isConnected,
                           feed: viewModel.liveViewFeed,
@@ -921,6 +924,46 @@ private struct ReconnectBanner: View {
         .sheet(isPresented: $showingNetworkSetup) {
             CameraNetworkSetupView()
         }
+    }
+}
+
+/// Stays up for as long as any disk a shot touches is low. A banner rather than a status message:
+/// the status line is overwritten by the next capture, and this has to still be there when the
+/// photographer next looks up.
+private struct DiskSpaceBanner: View {
+    let warning: DiskSpace.Warning
+
+    private var title: String {
+        switch warning.level {
+        case .full: return "Disk full"
+        case .critical: return "Almost out of disk space"
+        default: return "Disk space running low"
+        }
+    }
+
+    private var tint: Color { warning.level >= .critical ? .red : .orange }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: warning.level == .full ? "externaldrive.fill.badge.xmark"
+                                                     : "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.callout.weight(.semibold))
+                Text(warning.message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(tint.opacity(0.12))
+        .overlay(alignment: .bottom) { Divider() }
+        .help("Checked every 30 seconds and after every shot. Bracket, HDR and timelapse won't start if they can't fit.")
     }
 }
 
