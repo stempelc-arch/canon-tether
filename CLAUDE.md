@@ -1417,6 +1417,37 @@ Note this **supersedes the byte-identical checksum baseline** recorded above: th
 by design here. The technique still applies to future refactors — re-baseline the checksum after an
 intentional change and keep comparing against it.
 
+## Culling, file naming and credit (2026-10-16)
+
+**Ratings and rejects are Finder tags, like the flag** — `1 Star`…`5 Stars` and `Rejected`, spelled
+out so they can be typed into a Finder search. `CullState` (Core) owns the rules: pick and reject are
+opposites, a rating is independent of both (a reject keeps its stars), repeating a rating clears it.
+Keys follow Lightroom: 1–5, 0 clears, X rejects; ⌘/⌃/⌥ combinations pass through to the menus.
+
+**Filename templates** (`FilenameTemplate`, Core): `{project}` `{seq}` `{date}` `{time}` `{original}`,
+default `{date}-{time}` so existing projects don't change style. The sequence is **read off the
+folder's filenames every time, never stored** — a counter drifts the moment a file is deleted or
+added in Finder. A RAW+JPEG pair shares one number (matched on the camera's own filename via
+`lastImport`). Stack/HDR/timelapse folders are named by the template too, so they take a number and
+their merged file sorts among the shots; their hidden source frames keep timestamps.
+`GPhotoSession.baseNames` strips only *known* extensions, so a project called "J. Smith" isn't cut at
+the dot.
+
+**Credit** (`CaptureCredit`, Core → `CaptureMetadataWriter`, Lib; edited under Preferences → General
+→ Metadata, beside the naming it ships with — a separate tab was tried and moved) is XMP: merged losslessly into
+JPEG/TIFF with `CGImageDestinationCopyImageSource` (verified pixel-identical, EXIF intact, and ImageIO
+mirrors it into IPTC-IIM and TIFF Artist on its own), a `.xmp` **sidecar** for RAW (never overwriting
+an existing one), and attached at write time to merged TIFFs. Three traps found by harness:
+- `CGImageMetadataCreateFromXMPData` **returns nil for a document wrapped in `<?xpacket?>`.** The
+  packet starts at `<x:xmpmeta>`, as Lightroom's own sidecars do.
+- ImageIO won't create a JPEG destination at a path not ending in `.jpg` — the temp file is
+  `.credit-<name>`, keeping the extension.
+- **This project folder holds CR2 data saved under `.jpg` names** (an old import). RAW is judged on
+  the file's contents (`UTType.rawImage`), not just its extension.
+
+Credit is embedded **before** the capture is yielded to the gallery: the embed swaps in a new file,
+and a Finder tag written to the old inode in between (a quick F, or the focus verdict) would vanish.
+
 ## Backup: every capture to more than one disk (2026-09-28)
 
 Until this, a frame landed in exactly one folder on one drive — and on a tethered shoot the camera

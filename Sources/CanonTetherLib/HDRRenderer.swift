@@ -181,7 +181,7 @@ enum HDRRenderer {
                 outputURL as CFURL, UTType.tiff.identifier as CFString, 1, nil) else {
             throw RenderError.writeFailed
         }
-        CGImageDestinationAddImage(destination, cg, nil)
+        CaptureMetadataWriter.addImage(cg, to: destination)
         guard CGImageDestinationFinalize(destination) else { throw RenderError.writeFailed }
     }
 
@@ -274,7 +274,7 @@ enum HDRRenderer {
                                   intent: .defaultIntent) else { throw RenderError.writeFailed }
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, 1, nil)
         else { throw RenderError.writeFailed }
-        CGImageDestinationAddImage(destination, image, nil)
+        CaptureMetadataWriter.addImage(image, to: destination)
         guard CGImageDestinationFinalize(destination) else { throw RenderError.writeFailed }
     }
 }

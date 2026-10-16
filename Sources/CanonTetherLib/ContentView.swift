@@ -308,7 +308,8 @@ public struct ContentView: View {
 
     /// A local key-down monitor drives the shooting/reviewing shortcuts regardless of which control
     /// holds focus (a `Button` shortcut only works while the button is in the responder chain):
-    /// Space captures, ←/→ scrub the selection cursor, and F flags the current pick. Returning `nil`
+    /// Space captures, ←/→ scrub the selection cursor, F flags the current pick, and — as in
+    /// Lightroom — 1–5 rate it, 0 clears the rating and X rejects it. Returning `nil`
     /// swallows the event so macOS doesn't play the "no first responder" beep.
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
@@ -330,9 +331,22 @@ public struct ContentView: View {
                 reviewModel.step(1, in: viewModel.captures)
                 return nil
             default:
-                if event.charactersIgnoringModifiers?.lowercased() == "f", !event.isARepeat {
-                    // Flag whatever the main viewer is currently showing (latest or the held shot).
-                    reviewModel.toggleFlag(reviewModel.mainViewerURL(in: viewModel.captures))
+                // Culling acts on whatever the main viewer is showing (latest or the held shot).
+                let current = reviewModel.mainViewerURL(in: viewModel.captures)
+                let key = event.charactersIgnoringModifiers?.lowercased()
+                if key == "f", !event.isARepeat {
+                    reviewModel.toggleFlag(current)
+                    return nil
+                }
+                // ⌘X, ⌘1 and friends belong to the menus, not to culling.
+                let modified = !event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+                guard !modified, !event.isARepeat, let key else { return event }
+                if key == "x" {
+                    reviewModel.toggleReject(current)
+                    return nil
+                }
+                if let stars = Int(key), (0...5).contains(stars) {
+                    reviewModel.rate(current, stars: stars)
                     return nil
                 }
                 return event
@@ -988,6 +1002,8 @@ private struct SessionFilmstrip: View {
                                     url: url,
                                     isSelected: url == reviewModel.selectedURL,
                                     isFlagged: reviewModel.isFlagged(url),
+                                    rating: reviewModel.rating(of: url),
+                                    isRejected: reviewModel.isRejected(url),
                                     isOnClient: url == clientURL,
                                     focusResult: analysis.focus[url],
                                     exposureResult: analysis.exposure[url],
@@ -999,6 +1015,19 @@ private struct SessionFilmstrip: View {
                                 .contextMenu {
                                     Button(reviewModel.isFlagged(url) ? "Remove Flag" : "Flag for Slideshow") {
                                         reviewModel.toggleFlag(url)
+                                    }
+                                    Menu("Rating") {
+                                        ForEach(1...5, id: \.self) { stars in
+                                            Button(String(repeating: "★", count: stars) + "  (\(stars))") {
+                                                reviewModel.rate(url, stars: stars)
+                                            }
+                                        }
+                                        Divider()
+                                        Button("No Rating  (0)") { reviewModel.rate(url, stars: 0) }
+                                            .disabled(reviewModel.rating(of: url) == 0)
+                                    }
+                                    Button(reviewModel.isRejected(url) ? "Remove Reject  (X)" : "Reject  (X)") {
+                                        reviewModel.toggleReject(url)
                                     }
                                     Button("Show on Client Monitor") { reviewModel.showOnClient(url) }
                                     Divider()
@@ -1026,6 +1055,8 @@ private struct SessionThumb: View {
     let url: URL
     let isSelected: Bool
     let isFlagged: Bool
+    let rating: Int
+    let isRejected: Bool
     let isOnClient: Bool
     let focusResult: FocusResult?
     let exposureResult: ExposureResult?
@@ -1040,6 +1071,8 @@ private struct SessionThumb: View {
             ZStack(alignment: .topTrailing) {
                 thumbnail
                     .frame(width: 140, height: 94)
+                    // A reject stays visible — it may be un-rejected — but recedes from the picks.
+                    .opacity(isRejected ? 0.35 : 1)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
@@ -1058,6 +1091,28 @@ private struct SessionThumb: View {
                 .buttonStyle(.plain)
                 .padding(5)
                 .help(isFlagged ? "Remove flag (F)" : "Flag for slideshow (F)")
+
+                // Reject and star rating, top-leading (the flag owns top-trailing).
+                if isRejected || rating > 0 {
+                    HStack(spacing: 3) {
+                        if isRejected {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .heavy))
+                                .foregroundStyle(.red)
+                        }
+                        if rating > 0 {
+                            Text(String(repeating: "★", count: rating))
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.yellow)
+                        }
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 3)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .padding(6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .help(isRejected ? "Rejected (X)" : "\(rating) star\(rating == 1 ? "" : "s") (1–5, 0 clears)")
+                }
 
                 // Badge marking the shot currently on the client monitor.
                 if isOnClient {
@@ -1286,146 +1341,270 @@ private struct PreferencesView: View {
     @AppStorage("checkForUpdates") private var updatesEnabled = true
     @State private var backups: [CaptureBackup.Destination] = BackupSettings.load()
 
+    @State private var namingPattern = UserDefaults.standard.string(forKey: NamingSettings.templateKey)
+        ?? FilenameTemplate.timestamp.pattern
+    @State private var credit = CreditSettings.load()
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 16) {
             Text("Preferences")
                 .font(.title2.weight(.semibold))
 
-            // Capture folder
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Capture Folder").font(.headline)
-                HStack {
-                    Text(captureFolder.path)
-                        .font(.callout)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([captureFolder]) }
-                    Button("Choose…") { chooseFolder() }
-                }
-                Text("The current project. Choosing a folder switches projects right away — the gallery clears and repopulates from that folder, and your flags come back with it.")
+            // Tabs because one long sheet had outgrown a laptop screen. Each tab scrolls so a long
+            // backup list can never push the Done button out of reach.
+            TabView {
+                tab { generalTab }.tabItem { Text("General") }
+                tab { reviewTab }.tabItem { Text("Review") }
+                tab { updatesTab }.tabItem { Text("Updates") }
+            }
+
+            HStack {
+                Text("\(captureCount) photo\(captureCount == 1 ? "" : "s") in this session")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // Grouped so the VStack stays within SwiftUI's ten-child builder limit.
-            Group {
-                Divider()
-
-                Divider()
-
-                // Backup drives
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Backup Drives").font(.headline)
-                    ForEach(backups) { destination in
-                        HStack(spacing: 8) {
-                            // Connected or not, checked as the list is drawn: an external that has been
-                            // unplugged is the normal case, not an error, and the photographer needs to
-                            // see it here rather than discover it from a warning mid-shoot.
-                            Image(systemName: isConnected(destination) ? "externaldrive.fill.badge.checkmark"
-                                                                       : "externaldrive.badge.xmark")
-                                .foregroundStyle(isConnected(destination) ? Color.green : Color.orange)
-                                .help(isConnected(destination) ? "Connected" : "Not connected — copies to this drive are skipped")
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(destination.label).font(.callout)
-                                Text(destination.root.path)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            Button("Remove") { remove(destination) }
-                        }
-                    }
-                    Button("Add Drive…") { addBackup() }
-                    Text(backupExplanation)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Divider()
-
-            // Slideshow default
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Client Slideshow").font(.headline)
-                HStack {
-                    Text("Interval")
-                    Slider(value: $reviewModel.slideshowInterval, in: 2...15, step: 1)
-                    Text("\(Int(reviewModel.slideshowInterval))s")
-                        .font(.callout.monospacedDigit())
-                        .frame(width: 32, alignment: .trailing)
-                }
-            }
-
-            Divider()
-
-            // Focus check
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle(isOn: $focusEnabled) {
-                    Text("Focus Check").font(.headline)
-                }
-                Text("Scores each shot's sharpness and shows a green check / red ✗ with a confidence %. The verdict is written to the file as a Sharp/Soft Finder tag, so it shows up in Finder and returns with the project. The cut-off is fixed and calibrated — no dial to get wrong.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
-
-            // Exposure check
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle(isOn: $exposureEnabled) {
-                    Text("Exposure Check").font(.headline)
-                }
-                Text("Flags blown highlights, crushed shadows, and over-/under-exposure with a green/red meter (↑ too bright, ↓ too dark). Problem shots get an Overexposed/Underexposed Finder tag. The clipping tolerance is fixed and calibrated — no dial to get wrong.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // Grouped so the VStack stays within SwiftUI's ten-child builder limit.
-            Group {
-                Divider()
-
-                // Updates
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle(isOn: $updatesEnabled) {
-                        Text("Check for Updates").font(.headline)
-                    }
-                    HStack(spacing: 8) {
-                        Text(updateStatusText)
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if let url = updateChecker.releaseURL {
-                            Button("Download…") { NSWorkspace.shared.open(url) }
-                        } else {
-                            Button("Check Now") { Task { await updateChecker.check(userInitiated: true) } }
-                                .disabled(updateChecker.isChecking)
-                        }
-                    }
-                }
-
-                Spacer(minLength: 0)
-
-                HStack {
-                    Text("\(captureCount) photo\(captureCount == 1 ? "" : "s") in this session")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                    Spacer()
-                    Button("Done") { dismiss() }
-                        .keyboardShortcut(.defaultAction)
-                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
-        .frame(width: 520)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 580, height: 640)
+    }
+
+    private func tab<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) { content() }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var generalTab: some View {
+        // Capture folder
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Capture Folder").font(.headline)
+            HStack {
+                Text(captureFolder.path)
+                    .font(.callout)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([captureFolder]) }
+                Button("Choose…") { chooseFolder() }
+            }
+            Text("The current project. Choosing a folder switches projects right away — the gallery clears and repopulates from that folder, and your flags and ratings come back with it.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Divider()
+
+        namingSection
+
+        Divider()
+
+        metadataSection
+
+        Divider()
+
+        // Backup drives
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Backup Drives").font(.headline)
+            ForEach(backups) { destination in
+                HStack(spacing: 8) {
+                    // Connected or not, checked as the list is drawn: an external that has been
+                    // unplugged is the normal case, not an error, and the photographer needs to
+                    // see it here rather than discover it from a warning mid-shoot.
+                    Image(systemName: isConnected(destination) ? "externaldrive.fill.badge.checkmark"
+                                                               : "externaldrive.badge.xmark")
+                        .foregroundStyle(isConnected(destination) ? Color.green : Color.orange)
+                        .help(isConnected(destination) ? "Connected" : "Not connected — copies to this drive are skipped")
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(destination.label).font(.callout)
+                        Text(destination.root.path)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Remove") { remove(destination) }
+                }
+            }
+            Button("Add Drive…") { addBackup() }
+            Text(backupExplanation)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: File naming
+
+    private static let namingPresets: [(label: String, pattern: String)] = [
+        ("Project and number — Client Shoot_0042", "{project}_{seq}"),
+        ("Date and number — 20260916_0042", "{date}_{seq}"),
+        ("Date and time — 20260916-143302", FilenameTemplate.timestamp.pattern),
+        ("Camera's own name — IMG_1234", "{original}"),
+    ]
+
+    private var namingSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("File Naming").font(.headline)
+                Spacer()
+                Menu("Presets") {
+                    ForEach(Self.namingPresets, id: \.pattern) { preset in
+                        Button(preset.label) { setNaming(preset.pattern) }
+                    }
+                }
+                .fixedSize()
+            }
+            TextField("{project}_{seq}", text: Binding(get: { namingPattern }, set: setNaming))
+                .textFieldStyle(.roundedBorder)
+                .font(.callout.monospaced())
+            if let problem = FilenameTemplate(namingPattern).problem {
+                Label(problem + " Shots keep the date-and-time name until it's fixed.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                (Text("Next shot: ") + Text(namingExample).font(.caption.monospaced()).foregroundColor(.primary))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(FilenameTemplate.Token.allCases.map { "\($0.placeholder) \($0.explanation)" }
+                    .joined(separator: " · ")
+                 + ". Numbering carries on from the highest number already in the folder, and a RAW+JPEG pair shares one. Focus stacks, HDR and timelapses take a number too.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var namingExample: String {
+        let template = FilenameTemplate(namingPattern)
+        let project = captureFolder.lastPathComponent
+        let next = template.highestSequence(among: GPhotoSession.baseNames(in: captureFolder), project: project) + 1
+        return template.name(project: project, sequence: next, date: Date(), original: "IMG_1234") + ".CR2"
+    }
+
+    private func setNaming(_ pattern: String) {
+        namingPattern = pattern
+        UserDefaults.standard.set(pattern, forKey: NamingSettings.templateKey)
+    }
+
+    // MARK: Metadata
+
+    private var metadataSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Metadata").font(.headline)
+            creditField("Creator", "Your name", \.creator)
+            creditField("Copyright", copyrightPlaceholder, \.copyright)
+            creditField("Email", "you@example.com", \.email)
+            creditField("Website", "https://example.com", \.website)
+            creditField("Usage terms", "e.g. Licensed to the client for editorial use", \.usageTerms)
+            Text("Written into every new shot as it lands, and into merged stacks and HDRs: embedded in JPEG and TIFF, and as a .xmp sidecar beside each RAW — which is what Lightroom, Bridge and Capture One read on import. Leave Copyright blank to have it written as “© year Creator”. Shots already in the folder are left as they are.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var copyrightPlaceholder: String {
+        let year = Calendar.current.component(.year, from: Date())
+        return CaptureCredit(creator: credit.creator).copyrightNotice(year: year) ?? "© \(year) Your name"
+    }
+
+    private func creditField(_ label: String, _ placeholder: String,
+                             _ field: WritableKeyPath<CaptureCredit, String>) -> some View {
+        HStack {
+            Text(label)
+                .frame(width: 90, alignment: .trailing)
+            TextField(placeholder, text: Binding(
+                get: { credit[keyPath: field] },
+                set: { credit[keyPath: field] = $0; CreditSettings.save(credit) }))
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    // MARK: Review
+
+    @ViewBuilder
+    private var reviewTab: some View {
+        // Slideshow default
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Client Slideshow").font(.headline)
+            HStack {
+                Text("Interval")
+                Slider(value: $reviewModel.slideshowInterval, in: 2...15, step: 1)
+                Text("\(Int(reviewModel.slideshowInterval))s")
+                    .font(.callout.monospacedDigit())
+                    .frame(width: 32, alignment: .trailing)
+            }
+        }
+
+        Divider()
+
+        // Culling keys
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Culling").font(.headline)
+            Text("F flags a pick for the client slideshow, 1–5 set a star rating (pressing the same number again clears it, as does 0) and X rejects. All three are Finder tags on the file — Flagged, “3 Stars”, Rejected — so they show in Finder and come back with the project.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Divider()
+
+        // Focus check
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $focusEnabled) {
+                Text("Focus Check").font(.headline)
+            }
+            Text("Scores each shot's sharpness and shows a green check / red ✗ with a confidence %. The verdict is written to the file as a Sharp/Soft Finder tag, so it shows up in Finder and returns with the project. The cut-off is fixed and calibrated — no dial to get wrong.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Divider()
+
+        // Exposure check
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $exposureEnabled) {
+                Text("Exposure Check").font(.headline)
+            }
+            Text("Flags blown highlights, crushed shadows, and over-/under-exposure with a green/red meter (↑ too bright, ↓ too dark). Problem shots get an Overexposed/Underexposed Finder tag. The clipping tolerance is fixed and calibrated — no dial to get wrong.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: Updates
+
+    private var updatesTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $updatesEnabled) {
+                Text("Check for Updates").font(.headline)
+            }
+            HStack(spacing: 8) {
+                Text(updateStatusText)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let url = updateChecker.releaseURL {
+                    Button("Download…") { NSWorkspace.shared.open(url) }
+                } else {
+                    Button("Check Now") { Task { await updateChecker.check(userInitiated: true) } }
+                        .disabled(updateChecker.isChecking)
+                }
+            }
+        }
     }
 
     private var updateStatusText: String {

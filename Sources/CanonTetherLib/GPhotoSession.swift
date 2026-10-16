@@ -43,20 +43,6 @@ enum CaptureLocation {
 
     static let timelapseFolderSuffix = " Timelapse"
 
-    static func timelapseFolderName(for date: Date) -> String {
-        DateFormatter.captureFilenameFormatter.string(from: date) + timelapseFolderSuffix
-    }
-
-    static func hdrFolderName(for date: Date) -> String {
-        DateFormatter.captureFilenameFormatter.string(from: date) + hdrFolderSuffix
-    }
-
-    /// Name of the subfolder for a bracket shot at `date`, e.g. "20260911-143302 Focus Stack".
-    /// Shares the capture filename stamp so a stack sorts next to the frames around it.
-    static func stackFolderName(for date: Date) -> String {
-        DateFormatter.captureFilenameFormatter.string(from: date) + stackFolderSuffix
-    }
-
     static func isStackFolder(_ url: URL) -> Bool {
         groupFolderSuffixes.contains { url.lastPathComponent.hasSuffix($0) }
     }
@@ -1351,6 +1337,59 @@ actor GPhotoSession {
     /// The last warning shown, so a drive that stays unplugged doesn't re-warn per frame.
     private var lastBackupWarning: String?
 
+    /// The camera's name and our base name for the last shot imported into the project. One
+    /// release in RAW+JPEG downloads two files with the same camera name (IMG_1234.CR2 and
+    /// IMG_1234.JPG); they must share a number rather than becoming _0042 and _0043.
+    private var lastImport: (directory: URL, original: String, base: String)?
+
+    /// The next base name the filename template gives in the current project. The sequence is read
+    /// off the folder each time rather than kept as a counter: a counter drifts the moment a file is
+    /// deleted or added in Finder, and listing one folder is cheap against a shutter release.
+    private func captureBaseName(original: String) -> String {
+        if let lastImport, !original.isEmpty, lastImport.original == original,
+           lastImport.directory == captureDirectory {
+            return lastImport.base
+        }
+        let template = NamingSettings.template
+        let project = captureDirectory.lastPathComponent
+        let sequence = template.usesSequence
+            ? template.highestSequence(among: Self.baseNames(in: captureDirectory), project: project) + 1
+            : 0
+        return template.name(project: project, sequence: sequence, date: Date(), original: original)
+    }
+
+    /// The folder for a new focus stack, HDR or timelapse: named by the template like a shot, so a
+    /// stack takes the next number and its merged image is "<name>-stack.tif" among the rest.
+    private func newGroupFolder(suffix: String) -> URL {
+        // {original} has no camera name to give a folder; the timestamp is the nearest equivalent.
+        let base = captureBaseName(original: DateFormatter.captureFilenameFormatter.string(from: Date()))
+        var folder = captureDirectory.appendingPathComponent(base + suffix)
+        var collision = 2
+        while FileManager.default.fileExists(atPath: folder.path) {
+            folder = captureDirectory.appendingPathComponent("\(base)-\(collision)\(suffix)")
+            collision += 1
+        }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// Names in `directory` with extension or group-folder suffix removed — what the template's
+    /// numbering is read from. Only known extensions are stripped, so a name containing a dot
+    /// ("J. Smith_0004") isn't cut short.
+    static func baseNames(in directory: URL) -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let strippable = CaptureLocation.imageExtensions.union(["xmp"])
+        return names.compactMap { name in
+            if name.hasPrefix(".") { return nil }
+            if let suffix = CaptureLocation.groupFolderSuffixes.first(where: name.hasSuffix) {
+                return String(name.dropLast(suffix.count))
+            }
+            let url = URL(fileURLWithPath: name)
+            return strippable.contains(url.pathExtension.lowercased())
+                ? url.deletingPathExtension().lastPathComponent : name
+        }
+    }
+
     private func importDownloaded(_ downloadedName: String) -> URL? {
         // A live-view frame must never enter the gallery. This is reachable on an ordinary path:
         // pressing the shutter during live view cancels a `capture-preview` mid-flight, so the
@@ -1373,13 +1412,21 @@ actor GPhotoSession {
         // shot taken at one of the bracket's focus positions is part of that stack.
         let destinationDirectory = stackGroupDirectory ?? captureDirectory
         try? FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-        let stamp = DateFormatter.captureFilenameFormatter.string(from: Date())
-        var finalURL = destinationDirectory.appendingPathComponent(stamp + "." + downloadedURL.pathExtension)
+        // The photographer's filename template names the shots they deliver. A bracket's source
+        // frames are not deliverables — they live hidden in the bracket's folder, which itself
+        // carries the template name — so they keep plain timestamps and take no sequence number.
+        let isBracketFrame = stackGroupDirectory != nil
+        let base = isBracketFrame
+            ? DateFormatter.captureFilenameFormatter.string(from: Date())
+            : captureBaseName(original: downloadedURL.deletingPathExtension().lastPathComponent)
+        let ext = downloadedURL.pathExtension
+        var finalURL = destinationDirectory.appendingPathComponent(base + "." + ext)
         // A burst can land two frames within the same one-second stamp — disambiguate. A focus
         // bracket does this constantly: it can fire several frames inside one second.
-        if FileManager.default.fileExists(atPath: finalURL.path) {
-            finalURL = destinationDirectory.appendingPathComponent(
-                stamp + "-" + UUID().uuidString.prefix(4) + "." + downloadedURL.pathExtension)
+        var collision = 2
+        while FileManager.default.fileExists(atPath: finalURL.path) {
+            finalURL = destinationDirectory.appendingPathComponent("\(base)-\(collision).\(ext)")
+            collision += 1
         }
         do {
             try FileManager.default.moveItem(at: downloadedURL, to: finalURL)
@@ -1392,6 +1439,13 @@ actor GPhotoSession {
             return nil
         }
         log("downloaded \(finalURL.lastPathComponent)")
+        if !isBracketFrame {
+            lastImport = (captureDirectory, downloadedURL.deletingPathExtension().lastPathComponent, base)
+            // Before the gallery hears about the file, not after: embedding rewrites a JPEG by
+            // swapping in a new file, and a Finder tag (flag, focus verdict) written to the old one
+            // in between would be lost with it. The merged image carries the credit for a bracket.
+            if let sidecar = CaptureMetadataWriter.stamp(finalURL, log: log) { mirrorToBackups(sidecar) }
+        }
         mirrorToBackups(finalURL)
         // Bracket frames are deliberately not published to the gallery: the merged TIFF is what the
         // photographer reviews, and it is registered separately once the merge finishes. They are
@@ -2226,8 +2280,7 @@ actor GPhotoSession {
                                     highestISO: highestISO)
         var current = ExposureLadder.Settings(shutter: shutterSetting.current, iso: isoSetting.current)
 
-        let folder = captureDirectory.appendingPathComponent(CaptureLocation.timelapseFolderName(for: Date()))
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = newGroupFolder(suffix: CaptureLocation.timelapseFolderSuffix)
         stackGroupDirectory = folder
         defer { stackGroupDirectory = nil }
 
@@ -2330,8 +2383,7 @@ actor GPhotoSession {
         }
         try requireTimedShutter(setting)
         let metered = setting.current
-        let folder = captureDirectory.appendingPathComponent(CaptureLocation.hdrFolderName(for: Date()))
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = newGroupFolder(suffix: CaptureLocation.hdrFolderSuffix)
         stackGroupDirectory = folder
         defer { stackGroupDirectory = nil }
 
@@ -3619,11 +3671,9 @@ actor GPhotoSession {
             throw GPhotoError.commandFailed(capability.explanation ?? "Focus stacking isn't available.")
         }
 
-        // Everything this bracket downloads goes into its own folder, named with the same stamp
-        // format as a capture so it sorts among them.
-        let groupDirectory = captureDirectory
-            .appendingPathComponent(CaptureLocation.stackFolderName(for: Date()))
-        try? FileManager.default.createDirectory(at: groupDirectory, withIntermediateDirectories: true)
+        // Everything this bracket downloads goes into its own folder, named by the filename
+        // template like a capture so it sorts — and numbers — among them.
+        let groupDirectory = newGroupFolder(suffix: CaptureLocation.stackFolderSuffix)
         stackGroupDirectory = groupDirectory
         defer { stackGroupDirectory = nil }
 

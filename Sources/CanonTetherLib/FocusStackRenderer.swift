@@ -456,7 +456,7 @@ public enum FocusStackRenderer {
             url as CFURL, UTType.tiff.identifier as CFString, 1, nil) else {
             throw RenderError.writeFailed(url)
         }
-        CGImageDestinationAddImage(destination, image, nil)
+        CaptureMetadataWriter.addImage(image, to: destination)
         guard CGImageDestinationFinalize(destination) else { throw RenderError.writeFailed(url) }
     }
 }

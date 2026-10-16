@@ -1,4 +1,5 @@
 import SwiftUI
+import CanonTetherCore
 
 /// What the client monitor is currently showing, chosen by the photographer in the main window.
 enum ReviewMode: String, CaseIterable, Identifiable {
@@ -42,7 +43,7 @@ enum MainViewerMode: String, CaseIterable, Identifiable {
 @MainActor
 final class ReviewModel: ObservableObject {
     /// The Finder tag used to mark a photo as a client pick. Visible in Finder's sidebar/columns.
-    static let flagTag = "Flagged"
+    static let flagTag = CullState.flagTag
 
     static let slideshowIntervalKey = "slideshowInterval"
 
@@ -74,6 +75,9 @@ final class ReviewModel: ObservableObject {
     /// the client's screen.
     @Published var clientPinnedURL: URL?
     @Published private(set) var flagged: Set<URL> = []
+    /// Star ratings (1…5) and rejects, kept as Finder tags exactly like flags. See `CullState`.
+    @Published private(set) var ratings: [URL: Int] = [:]
+    @Published private(set) var rejected: Set<URL> = []
     @Published var slideshowInterval: Double = (UserDefaults.standard.object(forKey: slideshowIntervalKey) as? Double) ?? 4 {
         didSet {
             UserDefaults.standard.set(slideshowInterval, forKey: Self.slideshowIntervalKey)
@@ -113,6 +117,12 @@ final class ReviewModel: ObservableObject {
     }
 
     func isFlagged(_ url: URL) -> Bool { flagged.contains(url) }
+    func rating(of url: URL) -> Int { ratings[url] ?? 0 }
+    func isRejected(_ url: URL) -> Bool { rejected.contains(url) }
+
+    func cullState(of url: URL) -> CullState {
+        CullState(flagged: flagged.contains(url), rejected: rejected.contains(url), rating: rating(of: url))
+    }
 
     /// Drops every pointer into the current project's photos, for a project (capture-folder) switch.
     /// Without this the client monitor's `clientPinnedURL` — which `displayedURL` falls back to —
@@ -123,6 +133,8 @@ final class ReviewModel: ObservableObject {
         selectedURL = nil
         clientPinnedURL = nil
         flagged = []
+        ratings = [:]
+        rejected = []
         flagKnown = []
         slideshowIndex = 0
         lastKnownCaptures = []
@@ -133,7 +145,7 @@ final class ReviewModel: ObservableObject {
     /// cursor tracks the newest frame so F flags the shot currently on screen.
     func sync(with captures: [URL]) {
         lastKnownCaptures = captures
-        loadFlags(from: captures)
+        loadTags(from: captures)
         if selectedURL == nil || mainViewerMode == .latest {
             selectedURL = captures.last
         }
@@ -171,44 +183,65 @@ final class ReviewModel: ObservableObject {
 
     // MARK: - Finder tags
 
-    /// Reads the "Flagged" Finder tag off each *newly seen* capture and merges it into `flagged`.
+    /// Reads the culling tags (flag, rating, reject) off each *newly seen* capture.
     /// `sync` only ever appends to the capture list within a project (a project switch clears
     /// `flagged`/`flagKnown` via `resetForNewProject` first), so this does O(1) filesystem reads per
     /// new capture rather than re-reading every shot in the session on every arrival.
     private var flagKnown: Set<URL> = []
 
-    func loadFlags(from captures: [URL]) {
+    func loadTags(from captures: [URL]) {
         let unknown = captures.filter { !flagKnown.contains($0) }
         guard !unknown.isEmpty else { return }
         flagKnown.formUnion(unknown)
         // The xattr reads run off the main actor: opening a 1,000+-file project would otherwise do
         // that many synchronous filesystem reads in one main-thread pass — a visible UI freeze.
         Task.detached(priority: .userInitiated) { [weak self] in
-            let found = unknown.filter { url in
-                (try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames)?.contains(Self.flagTag) == true
+            let found: [(URL, CullState)] = unknown.compactMap { url in
+                let tags = (try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+                let state = CullState(tags: tags)
+                return state == CullState() ? nil : (url, state)
             }
             guard !found.isEmpty else { return }
-            await MainActor.run { [weak self] in self?.flagged.formUnion(found) }
+            await MainActor.run { [weak self] in
+                for (url, state) in found { self?.setInMemory(state, for: url) }
+            }
         }
     }
 
-    /// Toggles the "Flagged" Finder tag on a capture and mirrors it into the in-memory set. The
-    /// on-disk read-modify-write goes through `FinderTagQueue` so it can't interleave with an
-    /// analysis persist touching the same file's tag list (which would silently drop the pick).
+    /// Toggles the client-pick flag. Flagging a rejected shot un-rejects it.
     func toggleFlag(_ url: URL?) {
         guard let url else { return }
-        let shouldFlag = !flagged.contains(url)
-        if shouldFlag { flagged.insert(url) } else { flagged.remove(url) }
+        update(url, to: cullState(of: url).togglingFlag())
+    }
+
+    /// Toggles reject (X). Rejecting a flagged shot also takes it out of the client slideshow.
+    func toggleReject(_ url: URL?) {
+        guard let url else { return }
+        update(url, to: cullState(of: url).togglingReject())
+    }
+
+    /// Sets a 1…5 star rating, or clears it with 0 or by repeating the rating it already has.
+    func rate(_ url: URL?, stars: Int) {
+        guard let url else { return }
+        update(url, to: cullState(of: url).rated(stars))
+    }
+
+    /// Mirrors the new state in memory at once, then writes it to the file's Finder tags. The
+    /// on-disk read-modify-write goes through `FinderTagQueue` so it can't interleave with an
+    /// analysis persist touching the same file's tag list (which would silently drop the change).
+    private func update(_ url: URL, to state: CullState) {
+        setInMemory(state, for: url)
         FinderTagQueue.queue.async {
-            var tags = (try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
-            if shouldFlag {
-                if !tags.contains(Self.flagTag) { tags.append(Self.flagTag) }
-            } else {
-                tags.removeAll { $0 == Self.flagTag }
-            }
+            let tags = (try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
             // `URLResourceValues.tagNames` is read-only; the writable path is NSURL's key setter.
-            try? (url as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
+            try? (url as NSURL).setResourceValue(state.applied(to: tags), forKey: .tagNamesKey)
         }
+    }
+
+    private func setInMemory(_ state: CullState, for url: URL) {
+        if state.flagged { flagged.insert(url) } else { flagged.remove(url) }
+        if state.rejected { rejected.insert(url) } else { rejected.remove(url) }
+        ratings[url] = state.rating > 0 ? state.rating : nil
     }
 
     // MARK: - Slideshow
