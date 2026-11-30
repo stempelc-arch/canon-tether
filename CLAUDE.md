@@ -1424,8 +1424,11 @@ out so they can be typed into a Finder search. `CullState` (Core) owns the rules
 opposites, a rating is independent of both (a reject keeps its stars), repeating a rating clears it.
 Keys follow Lightroom: 1–5, 0 clears, X rejects; ⌘/⌃/⌥ combinations pass through to the menus.
 
-**Filename templates** (`FilenameTemplate`, Core): `{project}` `{seq}` `{date}` `{time}` `{original}`,
-default `{date}-{time}` so existing projects don't change style. The sequence is **read off the
+**Filename templates** (`FilenameTemplate`, Core): `{project}` `{seq}` `{date}` `{time}` `{stamp}`
+`{original}`, default `{stamp}` (`20261106-143302`) so existing projects don't change style. `{date}` is
+the readable "Nov 6 2026", which doesn't sort by date, so the default can't be built from it; the
+sequence matcher accepts both date styles. A `{…}` that isn't a placeholder is a `problem` (it used
+to be copied in literally, braces and all), with a one-click fix that drops the braces. The sequence is **read off the
 folder's filenames every time, never stored** — a counter drifts the moment a file is deleted or
 added in Finder. A RAW+JPEG pair shares one number (matched on the camera's own filename via
 `lastImport`). Stack/HDR/timelapse folders are named by the template too, so they take a number and
@@ -1447,6 +1450,233 @@ an existing one), and attached at write time to merged TIFFs. Three traps found 
 
 Credit is embedded **before** the capture is yielded to the gallery: the embed swaps in a new file,
 and a Finder tag written to the old inode in between (a quick F, or the focus verdict) would vanish.
+
+### Culls reach Finder, Lightroom and the backups (2026-11-06)
+
+`CullSync` (Lib) writes every pick, reject and rating to three places:
+- **Finder:** picks are **green** and rejects **red**. `NSURL`'s `.tagNamesKey` setter **strips tag
+  colours**: it writes every tag as `"Name\n0"`, which was measured, and that includes the analysis
+  store's Sharp/Soft rewrite. So *all* tag writes go through `FinderTags`, which writes the
+  `_kMDItemUserTags` xattr itself (`FinderTagCodec` in Core, unit-tested). Reading through
+  `tagNames` is fine, since it returns bare names. Finder draws the colour from the xattr, and
+  Spotlight indexes these tags. Both were checked live.
+- **Lightroom / Capture One / Bridge:** stars go to `xmp:Rating`. Pick and reject go to `xmp:Label`
+  as Green or Red, because no Adobe app stores a pick flag in XMP. `Rating = -1`, Bridge's reject,
+  is not used: Lightroom would read it as the rating and lose the stars. RAW gets a sidecar, edited
+  rather than replaced. If the sidecar can't be parsed, or the rewrite would drop tags, it is left
+  alone. `parseXMP` strips an `<?xpacket?>` wrapper first. JPEG and TIFF get a lossless merge, with
+  `kCFNull` deleting a field (verified pixel-identical, EXIF intact). Only the fields that changed
+  are written, and only a Green or Red label is ever cleared, so a label set in Lightroom survives.
+  Lightroom reads these on import; after import it needs Metadata → Read Metadata from Files.
+- **Backups:** the copy made when the shot landed predates the cull, and `mirror` skips a file that
+  is already present at the same size, which a 3→4 star sidecar is. So the changed file is mirrored
+  with `replacingExisting: true`: it is copied to a temporary, verified, then `rename`d over the old
+  copy, so a failed copy never costs the old backup. The tags are also set on the backup's copy.
+
+Shots culled before this was added are brought up to date when their project loads. They are
+recognised by an uncoloured Flagged or Rejected tag. A shot with stars but no pick or reject has no
+such marker and isn't backfilled.
+
+### Good Shots Only rejects what it hides (2026-11-06; one filter again 2026-11-16)
+
+There is one filter, **Good Shots Only**, judged by the shot assistant (`ShotAdvisor.grade`, see
+"Shot Assistant" below). History: it began as one Good Shots Only filter over the focus and exposure
+checks, was split into In Focus Only + Well Exposed Only so a moody dark frame wouldn't be culled
+with the soft ones, and was merged back once the assistant existed — its exposure rules no longer
+call a low-key frame bad, which was the reason for the split.
+
+While the filter is on, every shot it hides is also marked **Rejected** (red), so the verdict reaches
+Finder and Lightroom rather than living only in the filmstrip. `ShotAssistant.grades` is the single
+verdict used by the filter, the reject and the client slideshow, so they can't disagree. "Check
+focus" (borderline) counts as a failure, as it always has. The focus and exposure checks always run; they can no
+longer be switched off.
+
+`ReviewModel.autoReject` holds the rules:
+- **Never a flagged shot**, because the photographer's pick outranks a measurement.
+- **Each shot is judged once.** The `com.canontether.autoJudged` xattr records it, so a reject undone
+  with X stays undone, including after a relaunch.
+- **Nothing is judged until that shot's tags have loaded** (`tagsLoaded`). Otherwise a pick not yet
+  read off disk looks unflagged and gets rejected.
+
+It runs when the filter is switched on, and again on every analysis publish while it's on. Turning
+the filter off leaves the rejects in place, since they are real rejects by then.
+
+### The client slideshow plays the visible shots until something is flagged (2026-11-06)
+
+`ReviewModel.slideshowOrdered`: once anything is flagged, the slideshow plays the picks and nothing
+else, as before, because flagging is the photographer choosing what the client sees. Before then it
+plays every shot the filmstrip is currently showing, newest first, so the client screen is useful
+from the first frame rather than black until the first flag. Rejected shots never play, even when
+they are visible (dimmed) with the filters off. A flagged shot still plays even if Good Shots Only
+hides it, because it was picked deliberately. The main window gives `ReviewModel` the filmstrip's
+visibility as a closure (`isVisibleInFilmstrip`), reset whenever the filters change, which reads the
+analysis store live. The client screen's caption says which set is playing ("flagged" or "all
+shots").
+
+### ⌘-click to compare shots (2026-11-09)
+
+⌘-clicking filmstrip thumbnails builds `ReviewModel.compareSet`. With two or more shots in it, ←/→
+step only through those shots, in filmstrip order and wrapping, so a pair flips back and forth. Each
+step goes through `hold`, so in Selected mode the client monitor follows; nothing new was needed for
+that. The first ⌘-click keeps the shot already selected, as Finder does. A plain click or Esc ends
+the set. Taking the on-screen shot out of the set moves the viewer to one that is still in it.
+
+**Shift-click** (`selectRange`) adds every *visible* shot between the selected one and the clicked
+one, skipping shots hidden by Good Shots Only, and combines with ⌘-clicks.
+
+**A selection of two or more drives the client slideshow**, ahead of flags. It is the most deliberate
+"show these" there is, and it is temporary: clear it and the slideshow falls back to the flags, then
+to all visible shots. Selected rejects still play, because they were chosen. The client caption
+says "selection".
+
+With no multi-selection, ←/→ now walk only the shots the filmstrip shows (`isVisibleInFilmstrip`).
+Before, they stepped through shots hidden by the filter.
+
+## Google Drive upload via rclone (2026-11-10)
+
+This Mac (macOS 12.7) is too old for Google's Drive desktop app, so Preferences → Google Drive
+uploads through **rclone** (Homebrew, `/usr/local/bin/rclone`) driven as a subprocess (`Rclone.swift`).
+It reads the normal `~/.config/rclone/rclone.conf`, so an account set up in Terminal (`gdrive`)
+appears too. Sign-in runs `rclone authorize drive` (opens Google's page in the browser, prints a token
+between `--->` and `<---End paste`), then `config create|update <name> … token=… --non-interactive`.
+With a token, `--non-interactive` saves the remote and *then* prints an unanswered "refresh token?"
+question as JSON. That is expected, and the remote works. The app creates `canontether` and only
+offers Sign Out for accounts it created.
+
+Each project goes to `<parent>/<project folder name>` (`DrivePath`, Core); switching project makes
+that folder (`rclone mkdir` is idempotent, so no duplicate Drive folders). `DriveSync` (Lib, MainActor
+singleton) holds a **persisted queue** (`~/Library/Application Support/CanonTether/drive-upload-queue.json`)
+that is allowed to fall behind: one `rclone copyto` at a time, exponential retry capped at 5 min,
+never dropped for failing, paused on an expired sign-in. Uploaded: shots + sidecars, merged
+stack/HDR TIFFs, and the rewritten file after a cull. **Not** hidden bracket frames.
+
+- **`rclone about` takes ~35 s on Drive.** It is not the sign-in check (a top-level `lsjson` is);
+  free space is filled in afterwards.
+- rclone prints a NOTICE that its **shared Google client ID is being retired** on every command;
+  `Result.errorText` filters it. Preferences has fields for the photographer's own client ID, used
+  on the next sign-in.
+- Verified against the real Drive with a `swiftc` harness (folder create, no duplicate on re-create,
+  upload, skip unchanged re-upload, cleanup). The browser sign-in flow itself is unverified.
+
+## The focus check: the subject, at full resolution, against recent shots (2026-11-10)
+
+Reported as "the out-of-focus filter let through a bunch of blurry shots, some motion blur". Measured
+on that shoot (`~/Desktop/november 6 test`, Nov 9 frames: a moving masked model, ISO 3200, 1/125 s):
+the old `FocusAnalyzer` scored **every** frame 86–93, blurred or not. No threshold could have fixed
+it. Three faults, each now answered:
+
+- **Wrong place.** "Sharpest 3% of tiles" on a dark frame is always a specular chain, a buckle or the
+  floor at the frame edge, and those stay contrasty when smeared. `SubjectSharpness` measures the
+  **head** (Vision body pose, which found it on 85/92 masked frames where face detection found
+  almost none), else the camera's **in-focus AF points** (`CanonAFInfo`, parsed from MakerNote tag
+  0x0026; Canon Y points up, coordinates are unrotated sensor pixels), else the whole frame.
+- **Wrong scale.** A 1600 px sample is a 3.4× downsample, which erases a few pixels of smear. The
+  subject is cropped at **full resolution** (cap 2048; 1024 cut a close-up's eyes off).
+- **Normalisation rewarded darkness.** Gradient ÷ mean² explodes on dark frames. `CaptureSharpness`
+  is Crété-Roffet's blur metric per direction — a ratio, so brightness cancels — taking the
+  **worst** of four directions, since motion collapses one direction and leaves the rest.
+
+**No absolute sharpness threshold survives a change of subject.** The mask (hard metal edges) and
+the `Aug 13 Tests` client session (smooth skin) differ in raw sharpness by more than sharp and
+smeared frames of one subject do: the threshold that caught the mask's blur rejected ~20% of the
+client session, its sharp frames included. So `SharpnessBaseline` scores each shot as **% of the
+median of the previous 20 shots** — how a photographer culls a burst. Sharp ≥ 78, soft < 70, and
+remember "Check focus" counts as a failure for the filter. Result on the Nov 9 shoot: flags the 11
+smeared/soft frames plus two silhouettes and an empty frame, misses 2 (0172 at 79, 0178), flags
+no sharp frame; on a contiguous client-session run, under 9%, the ones inspected mostly genuinely
+softer than the frame before.
+
+- Readings are cached raw (`com.canontether.sharpness.v2`, "value,isotropy"), not as scores — a
+  score depends on its neighbours. The old `com.canontether.focusScore` is deliberately never read.
+- A verdict waits until every shot in its window is measured (`.pending` → no verdict), and
+  measuring a shot pulls its predecessors in. Early shots of a project borrow the shots after them.
+- **A shot is never part of its own baseline** (fixed 2026-11-10). It used to be, to fill out a short
+  baseline, so a project's lone first shot scored 100% against itself, showed green and was tagged
+  Sharp, then flipped to Soft and vanished from the filtered strip when the next shots arrived. Now
+  a shot needs `minimumSamples` (4) *other* readings, so the first four shots of a project have no
+  verdict until the fifth lands. `awaitsMoreShots` tells that apart from "still measuring":
+  those shots stay visible under a filter with a grey badge (`passesFilter`, `PendingFocusBadge`),
+  while a shot mid-measurement stays hidden as before. The first verdict is still delayed, but it
+  is never a reversal.
+- **"Motion blur" is relative too.** Isotropy (worst ÷ best direction) also depends on which way the
+  subject's own edges run: a checkerboard under a perfectly round defocus reads 0.56. Motion is
+  isotropy below 0.90 of the recent median, not an absolute number.
+- `FocusAnalyzer` is unchanged and still drives focus stacking's live-view work; its thresholds are
+  calibrated on its own numbers.
+- The `autoJudged` marker is only written on shots the filter *failed*, so shots that passed the old
+  check are re-judged under the new one; undone rejects stay undone.
+
+**Labelling at the wrong zoom misled me twice.** Contact sheets squashed "1:1" crops to two-thirds,
+and several frames I'd labelled sharp were visibly smeared at true 1:1 (the metric had them right).
+Check ground truth at genuine 1:1 before tuning against it.
+
+Covered by `Tests/CanonTetherTests/CaptureSharpnessTests.swift` (40 checks, run locally through a
+`swiftc` shim since `swift test` segfaults here) and an end-to-end harness over the real folder.
+
+## Shot Assistant: advice and settings changes per shot (2026-11-16)
+
+**One switch, nothing to tune** (Preferences → Review → Shot Assistant). The photographer asked for
+the assistant to be the only thing: the Focus Check / Exposure Check toggles, the noise-limit picker
+and the auto-correct checkbox were all removed (2026-11-16). Both checks always run; the noise limit
+is fixed at ISO 6400. Good Shots Only stays in the toolbar as the review filter.
+
+A card at the top of the inspector judges the newest shot and proposes **one combined settings
+change** (Apply / Undo, every value read back from the body), plus notes on what settings can't fix:
+add or reduce light, high contrast, noise, focus. `ShotAdvisor` + `ExposureDrift` (Core, tested in
+`ShotAdvisorTests`) are pure arithmetic; `ShotAssistant` (Lib) is the glue; `CameraViewModel
+.applySettings` does the verified write. **Rules choose settings, never a model** — a wrong setting
+ruins the next shot. A local LLM, if added, may only *explain*.
+
+- **The solver** moves one lever at a time from the body's own choice lists. Brighter: shutter (down
+  to 1/focal-length, never slower than already set), then ISO (to the noise limit), then aperture.
+  Darker: ISO towards 100, then shutter, then aperture. Motion blur forces the shutter ≥1 stop faster
+  and buys it back with ISO. **Never past 1/250 unless already shooting faster**: strobes on radio
+  triggers are invisible in EXIF, and past sync they draw a black band. In P/Av/Tv, or with Auto ISO,
+  exposure goes through exposure compensation instead.
+- **Noise is effective ISO**: ISO × 2^(stops the shot will be lifted). Measured first, on real
+  shoots ISO 100–10000: shadow noise off the RAW (NR off, `CIRAWFilter`) tracks ISO tightly across
+  scenes (≈0.0020 at 800, 0.0033 at 3200, 0.0055 at 6400), so ISO *is* the noise measure on this
+  body. The embedded JPEG is useless for noise — Canon's NR and JPEG compression put every ISO below
+  one 8-bit level. A pixel estimator also failed on single frames (0.0001 at ISO 800).
+
+### Exposure must not be metered off the frame (the replay that changed the design)
+
+Replayed over the real 226-frame low-key shoot (`november 6 test`), a median-based meter called
+**220 frames "4–6 stops under"** and would have opened to f/1.8. A head-region meter was no better
+(mask, hair, partial detections). So exposure moves for only three reasons:
+1. **Blown highlights** — objective data loss → darker by ⅓/⅔/1 by how much is gone.
+2. **Nothing lit** — the brightest 1% below 0.25 encoded → +1 stop. Those frames turned out to be
+   silhouettes against gels, which can be intended, so the note asks rather than tells.
+3. **Drift** — p95 brightness vs the median of the previous 5 shots, ≥0.95 stop. The photographer
+   changing a dial starts a new baseline (the assistant's own changes don't). Rolling, not anchored:
+   they brightened the lights mid-shoot and an anchored baseline nagged 45 frames running. ±0.6–0.8
+   stop is just recomposing.
+
+Crushed shadows alone change nothing — on that set they *are* the look.
+
+**There is no automatic mode any more** — it was built and removed with the other settings. If it
+comes back, the design that was worked out: act only on faults no picture wants (blown highlights,
+motion blur, ISO past the limit), never on drift or "nothing lit" (a strobe misfire, a cloud and a
+light moved on purpose read identically; a silhouette may be the point), require two consecutive
+shots asking for the same thing, cap at 1 stop, and stand down if the dials differ from the shot's
+EXIF.
+
+**Good Shots Only is `ShotAdvisor.grade`**: the same rules asked about the shot rather than the
+camera, so a verdict never depends on what the body is set to now or whether it's connected. A shot
+fails on any warning-or-worse: blown highlights, motion blur, focus not clearly sharp, nothing lit,
+drift ≥1.5 stops, effective ISO past the limit. Notices (drift under 1.5, deep shadows) pass. Every
+shot in the project is graded, not just the newest: `ShotAssistant` loads EXIF and brightness levels
+for all captures (levels cached in the `com.canontether.levels` xattr as "p95,p99") and regrades the
+lot whenever a reading changes — it's arithmetic over cached numbers, and drift depends on neighbours.
+Replayed on the low-key shoot: 143 kept, 83 rejected (37 motion blur, 26 unlit silhouettes).
+
+After the changes the low-key shoot gets advice on 97/226 frames (30 of them motion blur, from the
+existing calibrated check); the bright studio shoot (`~/Pictures/CanonTether`) 134/453, mostly motion
+blur. The replay harness reads the app's cached `com.canontether.exposure` xattrs and re-measures
+sharpness with `SubjectSharpness`, so it reproduces exactly what the app sees. **Unverified on the
+camera:** exposure-mode and exposure-compensation paths (`autoexposuremode`, `exposurecompensation`)
+are standard libgphoto2 EOS names but this body's spelling hasn't been seen in the log; a rule whose
+setting the camera doesn't report simply proposes nothing.
 
 ## Low disk warning (2026-10-16)
 
@@ -1938,6 +2168,155 @@ start that the app should work things out rather than expose knobs, and had alre
 controls stripped out of the focus panel for the same reason. **Reaching for a setting is what to do
 when the problem is genuinely a matter of taste, not when the problem is that the approach is wrong.**
 
+## Simplified vs Advanced mode (2026-11-06)
+
+The default app is **simplified tethering**: capture, live view, and assistant/client review. Focus
+Stack, HDR and Timelapse only appear in the toolbar with Preferences → General → **Advanced mode**
+on (`@AppStorage(AdvancedMode.key)`, default off). Turning the mode off only hides the buttons —
+it doesn't cancel a running job or close an open focus-stack window.
+
+Every toolbar control shows its **title next to its icon** (`ToolbarLabel`), so nobody has to learn
+what an icon means. A plain `Label` in a macOS toolbar shows only the icon unless the user switches
+the toolbar to "Icon and Text". `ToolbarLabel` is an explicit `HStack` so the toolbar can't drop the
+title. The segmented pickers (what the client sees, Latest/Hold) use text segments for the same reason.
+
+**Labels make the toolbar wide, and anything that doesn't fit drops silently into the » overflow
+menu.** The first build of this hid Preferences there, and with it the very toggle being added. The
+fix has three parts: the window title is hidden in the toolbar, the minimum window width is 1220
+(measured as the width at which the whole simplified toolbar fits, with the one Good Shots Only button; it was 1370 while there were two filter buttons), and Preferences… is in the app
+menu with ⌘, so it can always be reached. Advanced mode's extra buttons can still overflow on a
+narrow window. When adding a toolbar control, check the toolbar at the minimum width.
+
+## Keep Awake must keep the *display* on (2026-11-06)
+
+Reported as "the Keep Awake button isn't working", and it really did nothing. `GPhotoSession`'s App
+Nap guard holds `.userInitiated` for the app's whole lifetime, and that already includes idle
+*system* sleep. Keep Awake asked for the same thing, so pressing it changed nothing, and the screens,
+the client monitor included, still went dark on the display-sleep timer. It now also holds
+`.idleDisplaySleepDisabled`, and `pmset -g assertions` shows `PreventUserIdleDisplaySleep`. To check
+what an assertion really holds, read `pmset -g assertions`; the option names don't tell you. Its
+output isn't valid UTF-8 (device names), so decode it as Latin-1.
+
 ## Next steps
 - Confirm how the "other Mac" (where this was reopened) currently connects to the camera — USB or Ethernet — since that determines whether to resume the Ethernet investigation or go straight to USB + libgphoto2.
 - If USB: install `libgphoto2`/`gphoto2` via Homebrew, confirm `gphoto2 --auto-detect` sees the camera, then start building the app (SwiftUI native app was the agreed shape; scope included tethered capture, live view, camera settings control, and post-capture preview — build capture first, layer in the rest).
+
+## Camera image review: capture target is a preference (2026-11-10)
+
+On "Internal RAM" a frame never touches the card and **Canon shows no image review for it**, so the
+rear screen stays blank after every tethered shot. That was the app's hardcoded choice (for speed).
+Preferences → General → Camera → "Show shots on the camera's screen" (`CameraReviewSetting.key`,
+default off) switches `capturetarget` to "Memory card" instead: the body writes the card, reviews
+the shot, and gphoto2 downloads it from there. `GPhotoSession.applyCaptureTarget` runs on connect
+and again when the toggle changes, **live, with no reconnect** — libgphoto2's `_put_CaptureTarget`
+pushes the value to the camera immediately (read in `camlibs/ptp2/config.c`). In card mode it reads
+`/main/status/availableshots` and warns on 0, since a body with no card refuses to fire.
+
+The shell is launched with `--keep`, so card captures stay on the card (a second copy of the shoot).
+Harmless in RAM mode: ptp2's `delete_file_func` returns OK without doing anything for `capt*` files,
+and the RAM buffer is freed by the driver's own `transfercomplete` after the download.
+
+Unverified on the camera, including how card mode interacts with focus/HDR brackets, where the
+review display could compete with the live-view re-arm. If brackets misbehave with it on, force
+RAM for the bracket's duration (same shape as `withJPEGCapture`).
+
+## EOS R5 over Wi-Fi (2026-11-10)
+
+The R5 has no Ethernet; it tethers over Wi-Fi in **"Remote control (EOS Utility)"** mode (not
+"Connect to smartphone", which gphoto2 can't use). It speaks the same PTP/IP as the 1DX II's wired
+LAN, so the gphoto2 `ptpip:` connect path is shared unchanged. What *didn't* carry over was
+discovery: every heuristic in `networkCameraIP` assumes a direct cable with 169.254 addresses on
+both ends, and on Wi-Fi the camera sits on the router's subnet among phones and printers.
+
+- **Wi-Fi cameras are found by their SSDP announcement** of Canon's
+  `ICPO-WFTEOSSystemService` (`CameraAnnouncementListener`, parser `SSDPAnnouncement` in Core).
+  The announcement is identity; its source address is where to connect; a ping confirms it's
+  current. Matched on the service type only — never on "canon", since Canon printers speak UPnP.
+- **M-SEARCH goes out of non-link-local interfaces only.** Passive listening can't disturb a
+  pairing camera, but the wired 1DX II is touchy (see the 15740 notes), so no new packet is ever
+  sent onto the 169.254 link. The wired path runs first and is otherwise untouched.
+- **A remembered Wi-Fi address must match the remembered MAC** (`lastKnownCameraMAC`). On a cable
+  an address is an identity; on Wi-Fi DHCP gives it to the next phone, which answers pings fine.
+- Verified on this Mac: binds :1900 alongside other listeners, joins the group on en0 and en1, the
+  search reaches the wire, other UPnP devices on the Wi-Fi reply. Note the Claude Code shell
+  sandbox blocks inbound multicast — a "nothing replied" test from there means nothing.
+
+**Unverified on an R5.** Expect: the camera prompts once to pair with gphoto2's PTP/IP identity;
+CR3 is already handled everywhere `.cr2` is; R5 config paths (`capturetarget`, `eosremoterelease`,
+`manualfocusdrive`, `imageformat` choices) may differ from the 1DX II's and are where focus
+stacking / HDR / JPEG-bracket code is most likely to need adjusting. Wi-Fi throughput makes a
+45 MP RAW several seconds per frame — C-RAW or JPEG shoots much faster.
+
+### JPEG to the Mac, RAW stays on the card (2026-11-30)
+
+Preferences → General → Camera → "Send only JPEGs to the Mac — keep RAW on the card"
+(`CameraTransferSetting.jpegOnlyKey`). Built for R5 Wi-Fi shoots, where a 45 MP RAW costs seconds a
+frame. Body on **RAW+JPEG**; no app-side filtering — it is stock gphoto2:
+
+- **`--keep-raw`** (launch flag): both `capture-image-and-download` (`main.c` `save_captured_file`)
+  and `wait-event-and-download` (`actions.c`) download only names containing `.jpg`/`.JPG` and leave
+  the rest on the camera — so **HEIF is left too**. Confirmed in the 2.5.32 source and in the bundled
+  binary's `--help`.
+- **The capture target is forced to the card** while it's on. With the target on RAM, a RAW that
+  isn't downloaded is *dropped*, not kept. `applyCaptureTarget` reports loudly if the card target
+  can't be set or the card is full.
+- **Being a launch flag, toggling it restarts the shell** (`refreshCaptureTarget`, under the command
+  lock). Reconnect on a paired R5 is expected to be seconds; on the wired 1DX II it could mean a
+  re-pair, which is why it's only done on an explicit toggle.
+- Kept RAWs are parsed from `FILEADDED <name> <folder>` / `Keeping file <path> on the camera`
+  (`CaptureOutput.filesLeftOnCamera`). `--keep` prints "Keeping file" after a *downloaded* file too,
+  so names that were also saved are excluded — the 1DX II's normal RAM output is a test case.
+- **RAW-only body** = nothing reaches the Mac, silently. `RawOnlyDetector` flags a RAW whose JPEG
+  hasn't arrived in 12 s (the pair's two events can land in different polls, either order), and
+  `ImageQualityCheck` reads `imageformat` at connect and warns on RAW-only *or* JPEG-only (the
+  latter keeps no RAW, invisible until after the shoot). Unnameable hex values are `.unknown`, never
+  guessed.
+
+Covered by `JPEGOnlyTransferTests` (23 checks through the `swiftc` shim). **Unverified on an R5**:
+the R5's `capturetarget`/`imageformat` spellings and the event order of a RAW+JPEG pair over PTP/IP.
+
+### Any R5: R5, R5 Mark II, R5 C (2026-11-30)
+
+- **Over PTP/IP libgphoto2 has no model list at all** — every network camera is the generic
+  `"PTP/IP Camera"` (ptp2 `library.c` `ptpip_models`), and Canon EOS capture is chosen at runtime
+  from DeviceInfo: Canon vendor + `EOS_RemoteRelease` supported (`camera_capture`). So the R5,
+  R5 Mark II and R5 C get exactly the 1DX II's treatment over Wi-Fi. Over USB the Mark II isn't
+  listed even in 2.5.34 and falls to `"USB PTP Class Camera"` (capture + preview + config), then
+  the same runtime EOS path.
+- The app bundles **libgphoto2 2.5.34** (latest, May 2026). Its "canon eos: remoterelease config
+  values changed" is the `Press Half AF`/`Press Full MF` list, which `releaseSequence` already
+  matches — the 1DX II has been shooting on it.
+- SSDP match widened to any `ICPO-…EOS…` service type; other Canon UPnP services are logged and
+  never connected to. Searches alternate Canon's exact type with `ssdp:all`, so a body advertising
+  a variant name still answers.
+- **Preferences → Camera IP address** (`CameraAddress`, key `manualCameraIP`): tried first, falls
+  back to discovery if it doesn't answer. It needs no inbound traffic, so it also bypasses the
+  firewall problem below.
+
+### The firewall can silently stop Wi-Fi discovery (2026-11-30)
+
+Discovery *listens* (camera NOTIFYs, replies to M-SEARCH). macOS's application firewall holds an
+unsigned app's incoming traffic until "accept incoming connections?" is answered, and every
+rebuild changes the ad-hoc signature. Reproduced by the rehearsal: a freshly built harness heard
+nothing for **2½ minutes**, then connected 9 ms after the prompt was answered. `FirewallCheck`
+(Core) reads `socketfilterfw --getglobalstate`/`--getappblocked` (no sudo) once per launch, for the
+bundled app only, and its advice replaces "Waiting for camera…" rather than being overwritten.
+Check from Terminal: `socketfilterfw --getappblocked ".../CanonTether.app"`.
+
+**Status-line trap found by the rehearsal:** the UI shows only the *latest* status, and connecting
+ends with "Connected" — which replaced every connect-time warning (no card, wrong image quality)
+the instant it appeared. Connect-time warnings now go through `warn`, and `connectedStatus` shows
+the last one instead of a bare "Connected".
+
+### Camera rehearsal: `scripts/rehearsal/run.sh` (2026-11-30)
+
+Drives the real `GPhotoSession` (compiled from `Sources/`) against `fake-gphoto2`, a stand-in R5
+speaking gphoto2's shell protocol as the 2.5.32 source prints it, with `announce.py` multicasting
+the EOS Utility NOTIFY from this Mac and `ptpip-listener.py` accepting on 15740. 18 checks across:
+Wi-Fi discovery → `--keep-raw` launch → card target; app and body shutter delivering only the JPEG;
+RAW-only warning; mid-session toggle relaunching without `--keep-raw`; JPEG-only warning surviving
+"Connected"; typed address. Isolated via three development-only env overrides that are unset in
+normal use: `CANONTETHER_GPHOTO2`, `CANONTETHER_STAGING`, `CANONTETHER_LOG`; own defaults domain.
+`--no-build` reuses the last binary — **a rebuild re-triggers the firewall prompt and step 1 waits
+for it**, which is the failure above, not a regression. It proves the app; it cannot prove the real
+R5 matches the stand-in.

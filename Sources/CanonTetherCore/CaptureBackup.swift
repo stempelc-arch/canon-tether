@@ -86,6 +86,7 @@ public enum CaptureBackup {
     public static func mirror(_ file: URL,
                               inProjectAt project: URL,
                               to destinations: [Destination],
+                              replacingExisting: Bool = false,
                               fileManager: FileManager = .default) async -> [Outcome] {
         guard !destinations.isEmpty else { return [] }
         let relative = relativePath(of: file, inProjectAt: project)
@@ -94,7 +95,8 @@ public enum CaptureBackup {
             for destination in destinations {
                 group.addTask {
                     Outcome(destination: destination,
-                            result: copy(file, to: destination, relative: relative, fileManager: fileManager))
+                            result: copy(file, to: destination, relative: relative,
+                                         replacingExisting: replacingExisting, fileManager: fileManager))
                 }
             }
             var results: [Outcome] = []
@@ -109,6 +111,7 @@ public enum CaptureBackup {
     static func copy(_ file: URL,
                      to destination: Destination,
                      relative: String,
+                     replacingExisting: Bool = false,
                      fileManager: FileManager = .default) -> Result {
         // **The destination root must already exist.**
         //
@@ -127,6 +130,9 @@ public enum CaptureBackup {
             try fileManager.createDirectory(at: target.deletingLastPathComponent(),
                                             withIntermediateDirectories: true)
             let sourceSize = try size(of: file, fileManager: fileManager)
+            if replacingExisting, fileManager.fileExists(atPath: target.path) {
+                return replace(target, with: file, expectedSize: sourceSize, fileManager: fileManager)
+            }
             if fileManager.fileExists(atPath: target.path) {
                 // Same size means this shot is already safely here — a reconnected drive catching
                 // up, not a name collision. A *different* size is a truncated earlier attempt and
@@ -148,6 +154,32 @@ public enum CaptureBackup {
             guard written == sourceSize else {
                 try? fileManager.removeItem(at: target)
                 return .failed("copied \(written) of \(sourceSize) bytes — removed the partial file")
+            }
+            return .copied(bytes: written)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// Replaces a copy that is known to be out of date (a sidecar whose rating changed, a JPEG whose
+    /// metadata was rewritten) — where same-size is no evidence of same content.
+    ///
+    /// Copied to a hidden temporary beside the target, verified, then renamed over it: the rename is
+    /// atomic on one volume, so a copy that fails part-way leaves the old backup untouched rather
+    /// than leaving no backup at all.
+    static func replace(_ target: URL, with file: URL, expectedSize: Int64,
+                        fileManager: FileManager = .default) -> Result {
+        let temporary = target.deletingLastPathComponent()
+            .appendingPathComponent(".backup-\(UUID().uuidString)-" + target.lastPathComponent)
+        defer { try? fileManager.removeItem(at: temporary) }
+        do {
+            try fileManager.copyItem(at: file, to: temporary)
+            let written = try size(of: temporary, fileManager: fileManager)
+            guard written == expectedSize else {
+                return .failed("copied \(written) of \(expectedSize) bytes — kept the previous copy")
+            }
+            guard rename(temporary.path, target.path) == 0 else {
+                return .failed("couldn't replace the previous copy (errno \(errno))")
             }
             return .copied(bytes: written)
         } catch {

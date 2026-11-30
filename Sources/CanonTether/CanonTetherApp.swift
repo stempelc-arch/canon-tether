@@ -26,5 +26,18 @@ struct CanonTetherApp: App {
         WindowGroup {
             ContentView()
         }
+        // No window title in the toolbar: every control there now carries a text label, and the
+        // title's width was what pushed Preferences into the overflow chevron.
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .commands {
+            // The standard place for Preferences on a Mac (app menu, ⌘,) — always reachable,
+            // whatever the toolbar has room for.
+            CommandGroup(replacing: .appSettings) {
+                Button("Preferences…") {
+                    NotificationCenter.default.post(name: .showPreferences, object: nil)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+        }
     }
 }

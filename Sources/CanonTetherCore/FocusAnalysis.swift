@@ -25,23 +25,34 @@ public struct FocusResult: Equatable, Sendable {
     public let score: Int
     public let verdict: FocusVerdict
     public let peak: ScopePoint?
+    /// The softness is directional — the subject or camera moved — rather than missed focus. Only
+    /// ever set on a shot that isn't sharp.
+    public let motionBlur: Bool
 
-    public init(score: Int, verdict: FocusVerdict, peak: ScopePoint?) {
+    public init(score: Int, verdict: FocusVerdict, peak: ScopePoint?, motionBlur: Bool = false) {
         self.score = score
         self.verdict = verdict
         self.peak = peak
+        self.motionBlur = motionBlur && verdict != .sharp
     }
 
     /// Rebuilds a result from a cached score (read back from the file's xattr) without re-analysing
     /// the pixels — the peak location isn't cached, only the number that drives the badge.
-    public init(cachedScore score: Int, sharpThreshold: Int, softThreshold: Int) {
+    public init(cachedScore score: Int, motionBlur: Bool = false, sharpThreshold: Int, softThreshold: Int) {
         let clamped = min(max(score, 0), 100)
         self.init(score: clamped,
                   verdict: FocusAnalyzer.verdict(for: clamped, sharpThreshold: sharpThreshold, softThreshold: softThreshold),
-                  peak: nil)
+                  peak: nil, motionBlur: motionBlur)
     }
+
+    /// What the badge's tooltip and the inspector say: names motion blur when that's the cause.
+    public var label: String { motionBlur ? "Motion blur" : verdict.label }
 }
 
+/// **Captures are no longer judged with this** — see `CaptureSharpness`, which measures the subject
+/// at full resolution and catches motion blur. This stays for live-view work (focus stacking's
+/// sweeps and end-of-travel checks), whose thresholds were all calibrated on its numbers.
+///
 /// Estimates how confidently a capture is in focus, from the same downsampled RGBA grid the scopes
 /// measure (`ScopeFrame`). This is a **sharpness heuristic, not a truth**: it looks for crisp
 /// high-frequency detail in the *sharpest region* of the frame, so a sharp subject on a soft,

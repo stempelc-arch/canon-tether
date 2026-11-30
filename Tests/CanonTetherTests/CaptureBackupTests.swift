@@ -127,6 +127,28 @@ final class CaptureBackupTests: XCTestCase {
         XCTAssertEqual(size, 4096)
     }
 
+    /// A sidecar whose rating changed 3 → 4 is the same size and different content: when asked to
+    /// replace, the backup must take the new one rather than call it "already present".
+    func testReplacingExistingTakesSameSizeNewContent() async throws {
+        let project = scratch.appendingPathComponent("Shoot")
+        let file = project.appendingPathComponent("frame.xmp")
+        try makeFile(at: file, bytes: 512)
+        let drive = try destination("DriveA")
+        _ = await CaptureBackup.mirror(file, inProjectAt: project, to: [drive])
+
+        try Data(repeating: 0xCD, count: 512).write(to: file)
+        let skipped = await CaptureBackup.mirror(file, inProjectAt: project, to: [drive])
+        XCTAssertEqual(skipped.first?.result, .skipped(.alreadyPresent))
+
+        let replaced = await CaptureBackup.mirror(file, inProjectAt: project, to: [drive], replacingExisting: true)
+        XCTAssertEqual(replaced.first?.result, .copied(bytes: 512))
+        let target = drive.root.appendingPathComponent("Shoot/frame.xmp")
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: file))
+        // No temporary left beside it.
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: target.deletingLastPathComponent().path)
+        XCTAssertEqual(leftovers, ["frame.xmp"])
+    }
+
     // MARK: - Telling the photographer
 
     /// Silence when all is well; a named drive when it is not. "Backup failed" with no name leaves

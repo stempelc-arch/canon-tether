@@ -48,6 +48,13 @@ final class CaptureNamingTests: XCTestCase {
     func testHighestSequenceWithDateTokens() {
         let template = FilenameTemplate("{date}_{seq}")
         XCTAssertEqual(template.highestSequence(among: ["20260916_0003", "2026_0050"], project: ""), 3)
+        // Both the readable date and the older compact one count, so a folder keeps its numbering.
+        XCTAssertEqual(template.highestSequence(among: ["Sep 16 2026_0005", "20260915_0002"], project: ""), 5)
+    }
+
+    func testDateIsReadable() {
+        XCTAssertEqual(FilenameTemplate("King Iso_{date}_{seq}").name(project: "", sequence: 1, date: date, original: ""),
+                       "King Iso_Sep 16 2026_0001")
     }
 
     func testTemplateWithoutSequenceReportsZero() {
@@ -63,7 +70,35 @@ final class CaptureNamingTests: XCTestCase {
         XCTAssertNotNil(FilenameTemplate(".{seq}").problem)
     }
 
+    func testUnknownPlaceholderIsAProblemWithAFix() {
+        let template = FilenameTemplate("{King Iso}_{seq}")
+        XCTAssertEqual(template.unknownPlaceholders, ["{King Iso}"])
+        XCTAssertEqual(template.withoutUnknownBraces, "King Iso_{seq}")
+        XCTAssertNotNil(template.problem)
+        XCTAssertNil(FilenameTemplate(template.withoutUnknownBraces).problem)
+        // Known placeholders are left alone, and plain text has nothing to flag.
+        XCTAssertEqual(FilenameTemplate("{project}_{date}-{time}_{original}").unknownPlaceholders, [])
+        XCTAssertEqual(FilenameTemplate("{Project}_{seq}").withoutUnknownBraces, "Project_{seq}")
+    }
+
     // MARK: - CullState
+
+    func testPicksAreGreenAndRejectsRedOtherColoursKept() {
+        let previous = ["Sharp\n4", "Flagged\n0", "3 Stars\n0"]
+        let encoded = FinderTagCodec.encode(["Sharp", "Flagged", "3 Stars", "Rejected"], previous: previous)
+        XCTAssertEqual(encoded, ["Sharp\n4", "Flagged\n2", "3 Stars\n0", "Rejected\n6"])
+        XCTAssertTrue(FinderTagCodec.needsRecolour(previous))
+        XCTAssertFalse(FinderTagCodec.needsRecolour(encoded))
+        XCTAssertEqual(FinderTagCodec.decode(["Flagged\n2", "Plain"]),
+                       [.init(name: "Flagged", color: 2), .init(name: "Plain", color: 0)])
+    }
+
+    func testLightroomLabelsMatchTheFinderColours() {
+        XCTAssertEqual(CullState(flagged: true).xmpLabel, "Green")
+        XCTAssertEqual(CullState(rejected: true, rating: 3).xmpLabel, "Red")
+        XCTAssertNil(CullState(rating: 5).xmpLabel)
+        XCTAssertEqual(CullState.ownedXMPLabels, ["Green", "Red"])
+    }
 
     func testParsesTags() {
         let state = CullState(tags: ["Sharp", "Flagged", "3 Stars"])

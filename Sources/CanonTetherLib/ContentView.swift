@@ -7,6 +7,7 @@ public struct ContentView: View {
     @StateObject private var viewModel = CameraViewModel()
     @StateObject private var reviewModel = ReviewModel()
     @StateObject private var analysis = ShotAnalysisStore()
+    @StateObject private var assistant = ShotAssistant()
     @State private var keyMonitor: Any?
     @StateObject private var reviewWindow = ReviewWindowController()
     @StateObject private var sleepPreventer = SleepPreventer()
@@ -17,7 +18,12 @@ public struct ContentView: View {
     /// When on, the filmstrip hides shots with Soft/Borderline focus or Over/Under exposure, showing
     /// only the good ones — a fast triage pass so the photographer's picks come from shots worth
     /// looking at.
-    @State private var showingOnlyGood = false
+    /// Good Shots Only: hide (and reject) every shot the assistant wouldn't keep.
+    @State private var goodShotsOnly = false
+    /// Off by default: the app is a tethering tool first — capture, plus the assistant's and the
+    /// client's review. Focus stacking, HDR and timelapse are specialist jobs, and every button for
+    /// one is a button the everyday photographer has to read past.
+    @AppStorage(AdvancedMode.key) private var advancedMode = false
 
     public init() {}
 
@@ -37,7 +43,7 @@ public struct ContentView: View {
                 captureColumn
                     .frame(minWidth: 600, maxWidth: .infinity)
 
-                InspectorPanel(viewModel: viewModel, analysis: analysis,
+                InspectorPanel(viewModel: viewModel, analysis: analysis, assistant: assistant,
                                previewURL: reviewModel.mainViewerURL(in: viewModel.captures))
                     // HSplitView settles at one end of this range rather than at `idealWidth`, and
                     // the inspector is the one that expands — so it comes to rest at its *maximum*
@@ -50,19 +56,38 @@ public struct ContentView: View {
             Divider()
 
             SessionFilmstrip(viewModel: viewModel, reviewModel: reviewModel, analysis: analysis,
-                              showingOnlyGood: showingOnlyGood)
+                             assistant: assistant, goodShotsOnly: goodShotsOnly)
         }
-        .frame(minWidth: 960, minHeight: 700)
+        // The width at which the simplified toolbar fits whole, labels and all — below it Keep Awake
+        // and Preferences fall into the overflow chevron. 1220 was measured on screen with the one
+        // "Good Shots Only" filter button the toolbar has again now (it was briefly two, at 1370).
+        // Re-measure whenever a toolbar control changes. Advanced mode's extra buttons need a wider
+        // window still; Preferences stays reachable via ⌘, then.
+        .frame(minWidth: 1220, minHeight: 700)
         .task { viewModel.connect() }
         .onAppear {
             installKeyMonitor()
             reviewModel.sync(with: viewModel.captures)
+            analysis.setOrder(viewModel.captures)
+            assistant.attach(viewModel: viewModel, analysis: analysis)
         }
         .onDisappear(perform: removeKeyMonitor)
+        .onAppear { updateSlideshowVisibility() }
+        .onChange(of: goodShotsOnly) { _ in updateSlideshowVisibility() }
         .onChange(of: viewModel.captures) { newCaptures in
             reviewModel.sync(with: newCaptures)
+            // Focus verdicts compare each shot with the ones before it.
+            analysis.setOrder(newCaptures)
         }
         .toolbar { presenterToolbar }
+        // New verdicts while the filter is on: reject what it now hides. The publisher fires before
+        // the property changes, so the incoming grades are passed through.
+        .onReceive(assistant.$grades.dropFirst()) { grades in
+            if goodShotsOnly { rejectFailingShots(grades) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .showPreferences)) { _ in
+            showingPreferences = true
+        }
         .sheet(isPresented: $showingTimelapse) {
             TimelapseSheet(viewModel: viewModel)
         }
@@ -72,6 +97,42 @@ public struct ContentView: View {
                             captureCount: viewModel.captures.count)
         }
         .task { await updateChecker.checkInBackground() }
+        .task { DriveSync.shared.start() }
+    }
+
+    /// While the filter is on, the shots it hides are also marked rejected — red in Finder and
+    /// Lightroom — so the verdict outlasts the session. See `ReviewModel.autoReject` for what is
+    /// never rejected.
+    private func rejectFailingShots(_ grades: [URL: ShotAdvisor.Grade]? = nil) {
+        let grades = grades ?? assistant.grades
+        let failing = viewModel.captures.filter { grades[$0]?.isBad == true }
+        let count = reviewModel.autoReject(failing)
+        if count > 0 {
+            viewModel.report("Rejected \(count) shot\(count == 1 ? "" : "s") the assistant wouldn't keep "
+                             + "— select one and press X to undo")
+        }
+    }
+
+    /// Tells the client slideshow which shots the filmstrip is showing, so with nothing flagged it
+    /// plays exactly what the photographer can see. Reads the assistant's grades live, so verdicts
+    /// that arrive later are honoured without re-sending this.
+    private func updateSlideshowVisibility() {
+        let on = goodShotsOnly
+        reviewModel.isVisibleInFilmstrip = { [assistant] url in
+            !on || assistant.passesFilter(url)
+        }
+    }
+
+    /// Switching the filter on analyses the session (cached verdicts come straight off the files)
+    /// and rejects what it now hides.
+    private func toggleGoodShotsOnly() {
+        goodShotsOnly.toggle()
+        guard goodShotsOnly else { return }
+        rejectFailingShots()
+        Task {
+            await analysis.analyzeAll(viewModel.captures)
+            rejectFailingShots()
+        }
     }
 
     /// Divides the toolbar's groups.
@@ -109,8 +170,8 @@ public struct ContentView: View {
             Button {
                 viewModel.toggleLiveView()
             } label: {
-                Label("Live View", systemImage: viewModel.isLiveViewOn ? "video.fill" : "video")
-                    .foregroundStyle(viewModel.isLiveViewOn ? Color.green : Color.primary)
+                ToolbarLabel("Live View", systemImage: viewModel.isLiveViewOn ? "video.fill" : "video",
+                             tint: viewModel.isLiveViewOn ? .green : .primary)
             }
             .help(viewModel.isLiveViewOn
                   ? "Live view is on — click to go back to reviewing shots (⌘L)"
@@ -121,42 +182,46 @@ public struct ContentView: View {
             // the only way back to reviewing shots greyed out.
             .disabled(!viewModel.isConnected && !viewModel.isLiveViewOn)
 
-            Button {
-                focusStackWindow.toggle(viewModel: viewModel)
-            } label: {
-                Label("Focus Stack", systemImage: "camera.metering.center.weighted")
-            }
-            .help("Shoot a focus bracket and merge it into one all-in-focus image")
-            .disabled(!viewModel.isConnected)
+            // Advanced mode only (Preferences → General). The simplified app is for capture and
+            // review; these are the specialist jobs layered on top.
+            if advancedMode {
+                Button {
+                    focusStackWindow.toggle(viewModel: viewModel)
+                } label: {
+                    ToolbarLabel("Focus Stack", systemImage: "camera.metering.center.weighted")
+                }
+                .help("Shoot a focus bracket and merge it into one all-in-focus image")
+                .disabled(!viewModel.isConnected)
 
-            // A menu rather than a plain button: the spread is the one thing that changes between
-            // scenes, and burying it in Preferences would mean leaving the shot to go and set it.
-            Button {
-                viewModel.captureHDR()
-            } label: {
-                Label("HDR", systemImage: "camera.filters")
-            }
-            .help("Shoot an exposure bracket in RAW and blend it. Keeps shooting until nothing is "
-                  + "clipped or buried in noise, then takes each part of the picture from whichever "
-                  + "exposure rendered it well.")
-            .disabled(!viewModel.isConnected || viewModel.isBusy)
+                Button {
+                    viewModel.captureHDR()
+                } label: {
+                    ToolbarLabel("HDR", systemImage: "camera.filters")
+                }
+                .help("Shoot an exposure bracket in RAW and blend it. Keeps shooting until nothing is "
+                      + "clipped or buried in noise, then takes each part of the picture from whichever "
+                      + "exposure rendered it well.")
+                .disabled(!viewModel.isConnected || viewModel.isBusy)
 
-            Button {
-                showingTimelapse = true
-            } label: {
-                Label("Timelapse", systemImage: "timelapse")
+                Button {
+                    showingTimelapse = true
+                } label: {
+                    ToolbarLabel("Timelapse", systemImage: "timelapse")
+                }
+                .help("Shoot a timelapse, holding the exposure as the light changes")
+                .disabled(!viewModel.isConnected || viewModel.isBusy)
             }
-            .help("Shoot a timelapse, holding the exposure as the light changes")
-            .disabled(!viewModel.isConnected || viewModel.isBusy)
 
             toolbarSeparator
         }
 
         // MARK: What the client sees
         ToolbarItem(placement: .principal) {
+            // Text segments: "Latest / Selected / Slideshow" says what the client sees; three
+            // glyphs had to be learned.
             Picker("Client shows", selection: $reviewModel.mode) {
                 ForEach(ReviewMode.allCases) { mode in
-                    Label(mode.label, systemImage: mode.symbol).tag(mode)
+                    Text(mode.label).tag(mode)
                 }
             }
             .pickerStyle(.segmented)
@@ -167,8 +232,8 @@ public struct ContentView: View {
             Button {
                 reviewWindow.toggle(viewModel: viewModel, reviewModel: reviewModel)
             } label: {
-                Label("Client Review", systemImage: "rectangle.on.rectangle.angled")
-                    .foregroundStyle(reviewWindow.isPresented ? Color.green : Color.primary)
+                ToolbarLabel("Client Review", systemImage: "rectangle.on.rectangle.angled",
+                             tint: reviewWindow.isPresented ? .green : .primary)
             }
             .help(reviewWindow.isPresented
                   ? "Client screen is on — click to turn it off (⌘R)"
@@ -187,7 +252,7 @@ public struct ContentView: View {
                         Text("10 seconds").tag(10.0)
                     }
                 } label: {
-                    Label("Slideshow speed", systemImage: "timer")
+                    ToolbarLabel("Slideshow Speed", systemImage: "timer")
                 }
                 .help("How long each shot stays on the client screen")
             }
@@ -197,25 +262,23 @@ public struct ContentView: View {
 
         // MARK: This session's shots
         ToolbarItemGroup(placement: .primaryAction) {
+            // One filter, judged by the shot assistant: the same rules that advise on each shot
+            // decide which shots are worth keeping.
             Button {
-                showingOnlyGood.toggle()
-                if showingOnlyGood {
-                    Task { await analysis.analyzeAll(viewModel.captures) }
-                }
+                toggleGoodShotsOnly()
             } label: {
-                Label("Show Good Shots Only",
-                      systemImage: showingOnlyGood ? "line.3.horizontal.decrease.circle.fill"
-                                                   : "line.3.horizontal.decrease.circle")
-                    .foregroundStyle(showingOnlyGood ? Color.green : Color.primary)
+                ToolbarLabel("Good Shots Only",
+                             systemImage: goodShotsOnly ? "checkmark.seal.fill" : "checkmark.seal",
+                             tint: goodShotsOnly ? .green : .primary)
             }
-            .help(showingOnlyGood
-                  ? "Hiding soft-focus or bad-exposure shots — click to show everything"
-                  : "Filter the filmstrip to sharp, well-exposed shots, to flag picks faster")
+            .help(goodShotsOnly
+                  ? "Hiding shots the assistant wouldn't keep, and marking them rejected — click to show them again"
+                  : "Show only shots the assistant would keep: no blown highlights, motion blur, missed focus, unlit frames, sudden jumps in exposure or excess noise. The rest are marked rejected (red in Finder and Lightroom); flagged shots never are, and X undoes a reject.")
 
             Button {
                 viewModel.exportPicks(reviewModel.flaggedOrdered(in: viewModel.captures))
             } label: {
-                Label("Export Flagged", systemImage: "square.and.arrow.up")
+                ToolbarLabel("Export Flagged", systemImage: "square.and.arrow.up")
             }
             .help("Copy the flagged picks to a folder")
             // Just the emptiness check — building the full ordered list (filter + reverse over
@@ -231,8 +294,8 @@ public struct ContentView: View {
                 sleepPreventer.toggle()
             }
             .help(sleepPreventer.isPreventingSleep
-                  ? "Preventing sleep — click to allow the Mac to sleep again"
-                  : "Keep the Mac awake during the session")
+                  ? "Keeping the screens on — click to let them sleep again"
+                  : "Keep the screens on during the session, including the client monitor")
 
             Button {
                 showingPreferences = true
@@ -240,19 +303,20 @@ public struct ContentView: View {
                 // A badge rather than a toolbar item of its own: an update notice that claims a
                 // permanent slot pushes shooting controls into the overflow chevron even when
                 // there's no update to show, which is how Live View ended up hidden.
-                Label("Preferences", systemImage: "gearshape")
-                    .overlay(alignment: .topTrailing) {
+                ToolbarLabel("Preferences", systemImage: "gearshape")
+                    .overlay(alignment: .topLeading) {
                         if updateChecker.availableVersion != nil {
                             Circle()
                                 .fill(Color.accentColor)
                                 .frame(width: 7, height: 7)
-                                .offset(x: 3, y: -2)
+                                .offset(x: 10, y: -2)
                         }
                     }
             }
             .help(updateChecker.availableVersion.map { "Preferences (⌘,) — version \($0) is available" }
                   ?? "Preferences (⌘,)")
-            .keyboardShortcut(",", modifiers: .command)
+            // ⌘, lives on the app menu's Preferences… item, which is always reachable — a toolbar
+            // button can be pushed into the overflow chevron by a narrow window.
         }
     }
 
@@ -295,7 +359,7 @@ public struct ContentView: View {
     private var mainViewerControl: some View {
         Picker("Main viewer", selection: $reviewModel.mainViewerMode) {
             ForEach(MainViewerMode.allCases) { mode in
-                Label(mode.label, systemImage: mode.symbol).tag(mode)
+                Text(mode.label).tag(mode)
             }
         }
         .pickerStyle(.segmented)
@@ -333,6 +397,10 @@ public struct ContentView: View {
             case 124: // right arrow
                 reviewModel.step(1, in: viewModel.captures)
                 return nil
+            case 53: // escape — ends a ⌘-click multi-selection
+                guard !reviewModel.compareSet.isEmpty else { return event }
+                reviewModel.clearCompareSet()
+                return nil
             default:
                 // Culling acts on whatever the main viewer is showing (latest or the held shot).
                 let current = reviewModel.mainViewerURL(in: viewModel.captures)
@@ -368,6 +436,42 @@ public struct ContentView: View {
 
 // MARK: - Coffee (sleep prevention) toolbar button
 
+public extension Notification.Name {
+    /// Posted by the app menu's Preferences… item; the main window opens its Preferences sheet.
+    static let showPreferences = Notification.Name("CanonTether.showPreferences")
+}
+
+/// The preference that shows the specialist tools (focus stacking, HDR, timelapse). Shared by the
+/// toolbar and Preferences, so the key lives in one place.
+enum AdvancedMode {
+    static let key = "advancedMode"
+}
+
+/// Icon *and* title, always. A plain `Label` in a macOS toolbar draws only its icon (the title
+/// appears solely if the user customises the toolbar to "Icon and Text"), which left every control
+/// as a glyph to memorise. Built from an explicit `HStack` rather than `.labelStyle(.titleAndIcon)`
+/// so the title cannot be collapsed away by the toolbar.
+private struct ToolbarLabel: View {
+    let title: String
+    let systemImage: String
+    var tint: Color = .primary
+
+    init(_ title: String, systemImage: String, tint: Color = .primary) {
+        self.title = title
+        self.systemImage = systemImage
+        self.tint = tint
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .accessibilityHidden(true)
+            Text(title)
+        }
+        .foregroundStyle(tint)
+    }
+}
+
 private struct CoffeeButton: View {
     let isOn: Bool
     let action: () -> Void
@@ -376,13 +480,17 @@ private struct CoffeeButton: View {
 
     var body: some View {
         Button(action: action) {
-            ZStack {
-                SteamWisp(visible: isOn).offset(x: -3, y: steaming ? -12 : -6)
-                SteamWisp(visible: isOn).offset(x: 3, y: steaming ? -14 : -8)
-                Image(systemName: "cup.and.saucer.fill")
-                    .font(.system(size: 14))
+            HStack(spacing: 5) {
+                ZStack {
+                    SteamWisp(visible: isOn).offset(x: -3, y: steaming ? -12 : -6)
+                    SteamWisp(visible: isOn).offset(x: 3, y: steaming ? -14 : -8)
+                    Image(systemName: "cup.and.saucer.fill")
+                        .font(.system(size: 14))
+                }
+                .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
+                Text("Keep Awake")
             }
-            .frame(width: 20, height: 20)
         }
         .foregroundStyle(isOn ? Color.orange : Color.primary)
         .animation(.easeInOut(duration: 0.2), value: isOn)
@@ -505,6 +613,23 @@ private struct BadgeChrome<Content: View>: View {
     }
 }
 
+/// Grey counterpart of `FocusBadge` for a shot with no focus verdict yet. A missing badge read as
+/// "passed", and the first shot of a project once showed green before the comparison existed.
+private struct PendingFocusBadge: View {
+    /// True when the shot is measured and waiting for more shots to compare with; false while it
+    /// is still being measured.
+    let awaitingShots: Bool
+
+    var body: some View {
+        BadgeChrome(compact: true) {
+            Image(systemName: "dot.viewfinder").foregroundStyle(.secondary)
+        }
+        .help(awaitingShots
+              ? "Focus not judged yet. Focus is judged against your other shots in this project, so the first few wait until there are enough to compare with."
+              : "Checking focus…")
+    }
+}
+
 /// The focus-confidence read: a constant viewfinder glyph, tinted green/amber/red by verdict, plus
 /// the 0–100 score. It's a sharpness *estimate* (see `FocusAnalyzer`), not a guarantee — the tooltip
 /// says so and the middle "check focus" band keeps it from over-claiming. `compact` drops the number
@@ -531,7 +656,7 @@ private struct FocusBadge: View {
                 }
             }
         }
-        .help("Focus confidence \(result.score)% — \(result.verdict.label). A sharpness estimate of the in-focus region, not a guarantee.")
+        .help("Focus \(result.score)% — \(result.label). How sharp the subject is compared with your recent shots, where 100% is as sharp as you've been getting; an estimate, not a guarantee.")
     }
 }
 
@@ -858,6 +983,7 @@ private struct MetaBar: View {
 
     var body: some View {
         HStack {
+            DriveSyncIndicator()
             Spacer()
             if !metadata.isEmpty {
                 MetadataBar(metadata: metadata)
@@ -998,19 +1124,21 @@ private struct SessionFilmstrip: View {
     @ObservedObject var viewModel: CameraViewModel
     @ObservedObject var reviewModel: ReviewModel
     @ObservedObject var analysis: ShotAnalysisStore
-    let showingOnlyGood: Bool
+    @ObservedObject var assistant: ShotAssistant
+    let goodShotsOnly: Bool
 
-    /// Shots with a sharp focus verdict and a good exposure verdict. A capture not yet analyzed is
+    /// Shots the assistant grades good (`ShotAdvisor.grade`). A capture still being analyzed is
     /// kept out rather than assumed good, so the filter never shows an unscored bad shot — it
-    /// settles in as analysis catches up (triggered eagerly when the filter is switched on).
+    /// settles in as analysis catches up (triggered eagerly when the filter is switched on). The
+    /// exception is a project's first few shots, which can't be judged for focus until there are
+    /// more to compare them with: those show with a grey focus badge.
     private var displayedCaptures: [URL] {
-        guard showingOnlyGood else { return viewModel.captures }
-        return viewModel.captures.filter { url in
-            let goodFocus = analysis.focus[url].map { $0.verdict == .sharp } ?? false
-            let goodExposure = analysis.exposure[url].map { $0.verdict == .good } ?? false
-            return goodFocus && goodExposure
-        }
+        guard goodShotsOnly else { return viewModel.captures }
+        return viewModel.captures.filter { assistant.passesFilter($0) }
     }
+
+    /// Split out of `body`: inline, the lookup pushed the filmstrip past the type checker's limit.
+    private func awaitsMoreShots(_ url: URL) -> Bool { analysis.focusAwaitingShots.contains(url) }
 
     var body: some View {
         Group {
@@ -1023,10 +1151,10 @@ private struct SessionFilmstrip: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 24)
-            } else if showingOnlyGood && displayedCaptures.isEmpty {
+            } else if goodShotsOnly && displayedCaptures.isEmpty {
                 HStack {
                     Image(systemName: "exclamationmark.triangle")
-                    Text("No sharp, well-exposed shots yet")
+                    Text("No good shots yet")
                 }
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -1044,13 +1172,26 @@ private struct SessionFilmstrip: View {
                                 SessionThumb(
                                     url: url,
                                     isSelected: url == reviewModel.selectedURL,
+                                    isInCompareSet: reviewModel.isInCompareSet(url),
                                     isFlagged: reviewModel.isFlagged(url),
                                     rating: reviewModel.rating(of: url),
                                     isRejected: reviewModel.isRejected(url),
                                     isOnClient: url == clientURL,
                                     focusResult: analysis.focus[url],
+                                    focusAwaitingShots: awaitsMoreShots(url),
                                     exposureResult: analysis.exposure[url],
-                                    onSelect: { reviewModel.hold(url) },
+                                    onSelect: {
+                                        // ⌘-click builds a multi-selection to flip through with ←/→;
+                                        // shift-click selects the range up to here.
+                                        let modifiers = NSEvent.modifierFlags
+                                        if modifiers.contains(.shift) {
+                                            reviewModel.selectRange(to: url)
+                                        } else if modifiers.contains(.command) {
+                                            reviewModel.toggleInCompareSet(url)
+                                        } else {
+                                            reviewModel.select(url)
+                                        }
+                                    },
                                     onToggleFlag: { reviewModel.toggleFlag(url) },
                                     onAppear: { analysis.analyze(url) }
                                 )
@@ -1097,15 +1238,23 @@ private struct SessionFilmstrip: View {
 private struct SessionThumb: View {
     let url: URL
     let isSelected: Bool
+    /// Part of a ⌘-click multi-selection (the one on screen is also `isSelected`).
+    let isInCompareSet: Bool
     let isFlagged: Bool
     let rating: Int
     let isRejected: Bool
     let isOnClient: Bool
     let focusResult: FocusResult?
+    /// Measured, but no focus verdict until the project holds more shots to compare it with.
+    let focusAwaitingShots: Bool
     let exposureResult: ExposureResult?
     let onSelect: () -> Void
     let onToggleFlag: () -> Void
     let onAppear: () -> Void
+
+    /// No focus verdict yet, with the check switched on: draw a grey badge rather than nothing, so
+    /// an undecided shot never reads as one that passed.
+    private var focusUndecided: Bool { focusResult == nil }
 
     @State private var image: NSImage?
 
@@ -1119,8 +1268,16 @@ private struct SessionThumb: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(isSelected ? Color.accentColor : Color.black.opacity(0.15),
-                                          lineWidth: isSelected ? 3 : 1)
+                            .strokeBorder(isSelected || isInCompareSet ? Color.accentColor
+                                                                       : Color.black.opacity(0.15),
+                                          lineWidth: isSelected ? 3 : isInCompareSet ? 2 : 1)
+                    )
+                    // The others in a multi-selection get a lighter wash too, so the set reads at a
+                    // glance as a group with one of them on screen.
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color.accentColor.opacity(isInCompareSet && !isSelected ? 0.12 : 0))
+                            .allowsHitTesting(false)
                     )
                     .onTapGesture(perform: onSelect)
 
@@ -1171,9 +1328,13 @@ private struct SessionThumb: View {
                 }
 
                 // At-a-glance focus + exposure read, bottom-trailing (clears the flag and On-Client badges).
-                if focusResult != nil || exposureResult != nil {
+                if focusResult != nil || focusUndecided || exposureResult != nil {
                     HStack(spacing: 3) {
-                        if let focusResult { FocusBadge(result: focusResult, compact: true) }
+                        if let focusResult {
+                            FocusBadge(result: focusResult, compact: true)
+                        } else if focusUndecided {
+                            PendingFocusBadge(awaitingShots: focusAwaitingShots)
+                        }
                         if let exposureResult { ExposureBadge(result: exposureResult, compact: true) }
                     }
                     .padding(5)
@@ -1379,9 +1540,12 @@ private struct PreferencesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var captureFolder = CaptureLocation.directory
     // Keys mirror ShotAnalysisStore's key constants (string literals so they can key @AppStorage).
-    @AppStorage("focusCheckEnabled") private var focusEnabled = true
-    @AppStorage("exposureCheckEnabled") private var exposureEnabled = true
     @AppStorage("checkForUpdates") private var updatesEnabled = true
+    @AppStorage(AdvancedMode.key) private var advancedMode = false
+    @AppStorage(CameraReviewSetting.key) private var showShotsOnCamera = false
+    @AppStorage(CameraTransferSetting.jpegOnlyKey) private var jpegOnlyTransfer = false
+    @AppStorage(CameraAddress.userDefaultsKey) private var typedCameraIP = ""
+    @AppStorage(ShotAssistant.enabledKey) private var assistantEnabled = true
     @State private var backups: [CaptureBackup.Destination] = BackupSettings.load()
 
     @State private var namingPattern = UserDefaults.standard.string(forKey: NamingSettings.templateKey)
@@ -1398,6 +1562,7 @@ private struct PreferencesView: View {
             TabView {
                 tab { generalTab }.tabItem { Text("General") }
                 tab { reviewTab }.tabItem { Text("Review") }
+                tab { DriveSettingsView() }.tabItem { Text("Google Drive") }
                 tab { updatesTab }.tabItem { Text("Updates") }
             }
 
@@ -1422,8 +1587,7 @@ private struct PreferencesView: View {
         }
     }
 
-    @ViewBuilder
-    private var generalTab: some View {
+    private var captureFolderSection: some View {
         // Capture folder
         VStack(alignment: .leading, spacing: 8) {
             Text("Capture Folder").font(.headline)
@@ -1441,6 +1605,74 @@ private struct PreferencesView: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var cameraReviewSection: some View {
+        // Camera review — applied to the camera immediately, mid-session, without reconnecting.
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Camera").font(.headline)
+            HStack {
+                Text("Camera IP address")
+                TextField("Find automatically", text: $typedCameraIP)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 160)
+            }
+            Text(typedCameraIP.trimmingCharacters(in: .whitespaces).isEmpty
+                 ? "Leave empty and the app finds the camera on its own. If it doesn't, type the address shown on the camera's Wi-Fi info screen."
+                 : CameraAddress.parse(typedCameraIP) == nil
+                 ? "That isn't an IP address — it should look like 10.1.0.52. Until it is, the camera is found automatically."
+                 : "The app tries this address first. If the camera isn't answering there, it falls back to finding it automatically.")
+                .font(.caption)
+                .foregroundStyle(CameraAddress.parse(typedCameraIP) == nil && !typedCameraIP.trimmingCharacters(in: .whitespaces).isEmpty
+                                 ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.tertiary))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("Send only JPEGs to the Mac — keep RAW on the card", isOn: $jpegOnlyTransfer)
+                .onChange(of: jpegOnlyTransfer) { _ in viewModel.cameraReviewPreferenceChanged() }
+            Text(jpegOnlyTransfer
+                 ? "Set the camera to RAW+JPEG (JPEG, not HEIF). Each shot is saved to the card; only the JPEG comes to the Mac, so shots arrive much faster over Wi-Fi, and the RAW files stay on the card for later. Needs a card with free space. Changing this reconnects the camera."
+                 : "Every file the camera writes comes to the Mac, RAW included.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // JPEG-only transfer always saves to the card, so this toggle is moot while it's on.
+            Toggle("Show shots on the camera's screen", isOn: jpegOnlyTransfer ? .constant(true) : $showShotsOnCamera)
+                .disabled(jpegOnlyTransfer)
+                .onChange(of: showShotsOnCamera) { _ in viewModel.cameraReviewPreferenceChanged() }
+            Text(jpegOnlyTransfer
+                 ? "Always on while only JPEGs are sent: shots are saved to the card, so the camera shows them."
+                 : showShotsOnCamera
+                 ? "Each shot is saved to the camera's card and shown on its screen, then copied to the Mac. The card keeps a copy of every shot. Needs a card with free space, and shots reach the Mac slightly later."
+                 : "Shots go straight to the Mac without touching the card. Fastest, but the camera's screen stays blank after each shot.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var generalTab: some View {
+        // Mode — first, because it changes what the rest of the app shows.
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Mode").font(.headline)
+            Toggle("Advanced mode", isOn: $advancedMode)
+            Text(advancedMode
+                 ? "Focus Stack, HDR and Timelapse are in the toolbar. Turn this off to go back to the simplified tethering app."
+                 : "Simplified tethering: capture, live view, and reviewing shots with your assistant and the client. Turn this on to add Focus Stack, HDR and Timelapse to the toolbar.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Divider()
+
+        // Grouped only to stay under the view builder's ten-child limit.
+        Group {
+            cameraReviewSection
+            Divider()
+            captureFolderSection
         }
 
         Divider()
@@ -1489,8 +1721,8 @@ private struct PreferencesView: View {
 
     private static let namingPresets: [(label: String, pattern: String)] = [
         ("Project and number — Client Shoot_0042", "{project}_{seq}"),
-        ("Date and number — 20260916_0042", "{date}_{seq}"),
-        ("Date and time — 20260916-143302", FilenameTemplate.timestamp.pattern),
+        ("Date and number — Nov 6 2026_0042", "{date}_{seq}"),
+        ("Date and time — 20261106-143302", FilenameTemplate.timestamp.pattern),
         ("Camera's own name — IMG_1234", "{original}"),
     ]
 
@@ -1514,6 +1746,14 @@ private struct PreferencesView: View {
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                let template = FilenameTemplate(namingPattern)
+                if !template.unknownPlaceholders.isEmpty {
+                    Button("Use “\(template.withoutUnknownBraces)”") {
+                        setNaming(template.withoutUnknownBraces)
+                    }
+                    .controlSize(.small)
+                }
             } else {
                 (Text("Next shot: ") + Text(namingExample).font(.caption.monospaced()).foregroundColor(.primary))
                     .font(.caption)
@@ -1576,6 +1816,18 @@ private struct PreferencesView: View {
 
     // MARK: Review
 
+    private var assistantSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $assistantEnabled) {
+                Text("Shot Assistant").font(.headline)
+            }
+            Text("After each shot the assistant checks focus, motion blur, exposure and noise against the settings it was taken at, and tells you what to change — on the camera, with one click, or in the light. Good Shots Only in the toolbar uses the same judgement to cull for review.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     @ViewBuilder
     private var reviewTab: some View {
         // Slideshow default
@@ -1595,7 +1847,7 @@ private struct PreferencesView: View {
         // Culling keys
         VStack(alignment: .leading, spacing: 8) {
             Text("Culling").font(.headline)
-            Text("F flags a pick for the client slideshow, 1–5 set a star rating (pressing the same number again clears it, as does 0) and X rejects. All three are Finder tags on the file — Flagged, “3 Stars”, Rejected — so they show in Finder and come back with the project.")
+            Text("F flags a pick for the client slideshow, 1–5 set a star rating (pressing the same number again clears it, as does 0) and X rejects. While Good Shots Only is on, the shots it hides are rejected for you — never a flagged one, and X undoes it. Picks show green and rejects red, in Finder and as Lightroom colour labels; stars become Lightroom ratings. ⌘-click shots in the filmstrip to select them, or shift-click to select a range: ← → then flip between just those, the client follows in Selected mode, and the slideshow plays only them. Click once or press Esc to end it.")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1603,29 +1855,7 @@ private struct PreferencesView: View {
 
         Divider()
 
-        // Focus check
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $focusEnabled) {
-                Text("Focus Check").font(.headline)
-            }
-            Text("Scores each shot's sharpness and shows a green check / red ✗ with a confidence %. The verdict is written to the file as a Sharp/Soft Finder tag, so it shows up in Finder and returns with the project. The cut-off is fixed and calibrated — no dial to get wrong.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-
-        Divider()
-
-        // Exposure check
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $exposureEnabled) {
-                Text("Exposure Check").font(.headline)
-            }
-            Text("Flags blown highlights, crushed shadows, and over-/under-exposure with a green/red meter (↑ too bright, ↓ too dark). Problem shots get an Overexposed/Underexposed Finder tag. The clipping tolerance is fixed and calibrated — no dial to get wrong.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        assistantSection
     }
 
     // MARK: Updates

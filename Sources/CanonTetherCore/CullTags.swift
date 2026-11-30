@@ -65,3 +65,74 @@ public struct CullState: Equatable, Sendable {
         return next
     }
 }
+
+// MARK: - Colour: Finder and Lightroom
+
+extension CullState {
+    /// Finder's colour index for a tag this app owns: green for a pick, red for a reject, so they
+    /// read at a glance in any Finder view. Nil for every other tag (ratings, Sharp, …), which keep
+    /// whatever colour they already had.
+    ///
+    /// Finder's indices: 0 none, 1 grey, 2 green, 3 purple, 4 blue, 5 yellow, 6 red, 7 orange.
+    public static func finderColor(for tag: String) -> Int? {
+        switch tag {
+        case flagTag: return 2
+        case rejectTag: return 6
+        default: return nil
+        }
+    }
+
+    /// The Lightroom/Capture One colour label (`xmp:Label`) matching the Finder colour, so a pick is
+    /// green and a reject red in both places. Nil when neither.
+    ///
+    /// Not `xmp:Rating = -1` for a reject, which is Bridge's convention: Lightroom would read it as
+    /// the rating and the shot's stars would be lost.
+    public var xmpLabel: String? {
+        if flagged { return "Green" }
+        if rejected { return "Red" }
+        return nil
+    }
+
+    /// Labels this app writes, and so may remove. A label set some other way (a Blue from
+    /// Lightroom, say) is never this app's to clear.
+    public static let ownedXMPLabels: Set<String> = ["Green", "Red"]
+}
+
+/// Encodes Finder tags as they're stored on disk, colours included.
+///
+/// The `com.apple.metadata:_kMDItemUserTags` xattr holds each tag as `"Name\n<colour index>"`.
+/// The public setter (`NSURL` + `.tagNamesKey`) takes names only and **writes every tag with colour
+/// 0, stripping any colour already there** (measured), so the app writes this attribute itself.
+public enum FinderTagCodec {
+    public struct Tag: Equatable, Sendable {
+        public var name: String
+        public var color: Int
+        public init(name: String, color: Int) { self.name = name; self.color = color }
+    }
+
+    public static func decode(_ raw: [String]) -> [Tag] {
+        raw.map { entry in
+            let parts = entry.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            let color = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
+            return Tag(name: String(parts[0]), color: color)
+        }
+    }
+
+    /// `names` as stored entries. Tags this app colours get their colour; every other tag keeps the
+    /// colour it had in `previous` (one the photographer chose in Finder), or none.
+    public static func encode(_ names: [String], previous: [String]) -> [String] {
+        let before = Dictionary(decode(previous).map { ($0.name, $0.color) }, uniquingKeysWith: { a, _ in a })
+        return names.map { name in
+            let color = CullState.finderColor(for: name) ?? before[name] ?? 0
+            return "\(name)\n\(color)"
+        }
+    }
+
+    /// True when a pick or reject is stored without its colour — tagged before colours existed, or
+    /// by another tool — so it should be rewritten.
+    public static func needsRecolour(_ raw: [String]) -> Bool {
+        decode(raw).contains { tag in
+            CullState.finderColor(for: tag.name).map { $0 != tag.color } ?? false
+        }
+    }
+}

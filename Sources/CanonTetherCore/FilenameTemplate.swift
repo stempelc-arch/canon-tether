@@ -11,10 +11,12 @@ public struct FilenameTemplate: Equatable, Sendable {
     public init(_ pattern: String) { self.pattern = pattern }
 
     /// The app's original naming, kept as the default so existing projects don't change style.
-    public static let timestamp = FilenameTemplate("{date}-{time}")
+    /// `{stamp}` rather than `{date}-{time}`: `{date}` is now written for reading ("Nov 6 2026"),
+    /// and the default has to stay the compact form that sorts in shooting order.
+    public static let timestamp = FilenameTemplate("{stamp}")
 
     public enum Token: String, CaseIterable, Sendable {
-        case project, seq, date, time, original
+        case project, seq, date, time, stamp, original
 
         public var placeholder: String { "{\(rawValue)}" }
 
@@ -22,8 +24,9 @@ public struct FilenameTemplate: Equatable, Sendable {
             switch self {
             case .project: return "the capture folder's name"
             case .seq: return "a running number, 0001, 0002, …"
-            case .date: return "date, 20260916"
+            case .date: return "date, Nov 6 2026"
             case .time: return "time, 143302"
+            case .stamp: return "date and time, 20261106-143302"
             case .original: return "the camera's own name, IMG_1234"
             }
         }
@@ -40,7 +43,33 @@ public struct FilenameTemplate: Equatable, Sendable {
         if pattern.trimmingCharacters(in: .whitespaces).isEmpty { return "The name can't be empty." }
         if pattern.contains("/") || pattern.contains(":") { return "Names can't contain / or :." }
         if pattern.hasPrefix(".") { return "A name starting with . would be hidden in Finder." }
+        // Braces mean "fill this in". Anything else in them used to be copied into the filename
+        // literally, braces included — typing a project name as `{King Iso}` gave
+        // "{King Iso}_0001.CR2" with no hint why. Point at the fix instead.
+        if let unknown = unknownPlaceholders.first {
+            return "\(unknown) isn't a placeholder. For your own text, type it without braces: "
+                + "\(withoutUnknownBraces)."
+        }
         return nil
+    }
+
+    /// `{…}` groups in the pattern that aren't one of the `Token` placeholders, in order.
+    public var unknownPlaceholders: [String] {
+        guard let regex = try? NSRegularExpression(pattern: "\\{[^{}]*\\}") else { return [] }
+        let known = Set(Token.allCases.map(\.placeholder))
+        return regex.matches(in: pattern, range: NSRange(pattern.startIndex..., in: pattern))
+            .compactMap { Range($0.range, in: pattern).map { String(pattern[$0]) } }
+            .filter { !known.contains($0) }
+    }
+
+    /// The pattern with the braces stripped from every unknown placeholder — what the photographer
+    /// almost certainly meant (`{King Iso}_{seq}` → `King Iso_{seq}`).
+    public var withoutUnknownBraces: String {
+        var result = pattern
+        for unknown in Set(unknownPlaceholders) {
+            result = result.replacingOccurrences(of: unknown, with: String(unknown.dropFirst().dropLast()))
+        }
+        return result
     }
 
     /// The base name (no extension) for one capture.
@@ -50,6 +79,9 @@ public struct FilenameTemplate: Equatable, Sendable {
         result = result.replacingOccurrences(of: Token.seq.placeholder, with: Self.padded(sequence))
         result = result.replacingOccurrences(of: Token.date.placeholder, with: Self.dateFormatter.string(from: date))
         result = result.replacingOccurrences(of: Token.time.placeholder, with: Self.timeFormatter.string(from: date))
+        result = result.replacingOccurrences(of: Token.stamp.placeholder,
+                                             with: Self.compactDateFormatter.string(from: date) + "-"
+                                                + Self.timeFormatter.string(from: date))
         result = result.replacingOccurrences(of: Token.original.placeholder, with: Self.sanitized(original))
         return result
     }
@@ -85,8 +117,10 @@ public struct FilenameTemplate: Equatable, Sendable {
                 case .seq:
                     regex += capturedSequence ? "\\k<seq>" : "(?<seq>\\d{\(Self.sequenceDigits),})"
                     capturedSequence = true
-                case .date: regex += "\\d{8}"
+                // Either date style, so a folder shot before the change keeps its numbering.
+                case .date: regex += "(?:\\d{8}|[A-Z][a-z]{2} \\d{1,2} \\d{4})"
                 case .time: regex += "\\d{6}"
+                case .stamp: regex += "\\d{8}-\\d{6}"
                 case .original: regex += ".+?"
                 }
                 remaining = remaining.dropFirst(token.placeholder.count)
@@ -111,7 +145,9 @@ public struct FilenameTemplate: Equatable, Sendable {
         text.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
     }
 
-    private static let dateFormatter = formatter("yyyyMMdd")
+    /// "Nov 6 2026": readable at a glance in a filename. Doesn't sort by date — `{stamp}` does.
+    private static let dateFormatter = formatter("MMM d yyyy")
+    private static let compactDateFormatter = formatter("yyyyMMdd")
     private static let timeFormatter = formatter("HHmmss")
 
     private static func formatter(_ format: String) -> DateFormatter {

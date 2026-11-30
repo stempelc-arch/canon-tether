@@ -10,6 +10,7 @@ import CanonTetherCore
 struct InspectorPanel: View {
     @ObservedObject var viewModel: CameraViewModel
     @ObservedObject var analysis: ShotAnalysisStore
+    let assistant: ShotAssistant
     /// The shot the main viewer is showing — what the scopes and the focus/exposure readout measure.
     let previewURL: URL?
 
@@ -63,6 +64,7 @@ struct InspectorPanel: View {
     private var settingsList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                AssistantCard(assistant: assistant, isConnected: viewModel.isConnected)
                 if viewModel.settings.isEmpty {
                     connectingCard
                 } else {
@@ -155,7 +157,7 @@ private struct QualityReadout: View {
             Text("Focus").foregroundStyle(.secondary)
             Text("\(f.score)%").foregroundStyle(tint)
         }
-        .help("Focus confidence — \(f.verdict.label). A sharpness estimate of the in-focus region, not a guarantee.")
+        .help("Focus — \(f.label). How sharp the subject is compared with your recent shots, where 100% is as sharp as you've been getting; an estimate, not a guarantee.")
     }
 
     private func exposureView(_ e: ExposureResult) -> some View {

@@ -8,6 +8,10 @@ import AppKit
 final class CameraViewModel: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var statusText = "Not connected"
+
+    /// Puts a message in the status line, for things decided outside the camera session (e.g. the
+    /// filter rejecting shots).
+    func report(_ message: String) { statusText = message }
     @Published private(set) var errorMessage: String?
     @Published private(set) var lastCaptureURL: URL?
     @Published private(set) var settings: [CameraSetting] = []
@@ -292,6 +296,7 @@ final class CameraViewModel: ObservableObject {
         }
         lastCaptureURL = url
         statusText = "Merged focus stack \(url.lastPathComponent)"
+        DriveSync.shared.enqueue(url, inProjectAt: CaptureLocation.directory)
         refreshDiskSpace()
     }
 
@@ -430,6 +435,8 @@ final class CameraViewModel: ObservableObject {
         loadExistingCaptures()
         // A new project can be on a different disk entirely.
         refreshDiskSpace()
+        // Make the matching Google Drive folder now, so it can be shared before the first shot.
+        DriveSync.shared.projectChanged()
 
         // Deliberately NOT routed through `run`: its isBusy guard silently *discarded* the repoint
         // whenever a connect/capture was in flight — the gallery showed the new project while every
@@ -439,6 +446,13 @@ final class CameraViewModel: ObservableObject {
         Task {
             await self.session.setCaptureDirectory(url)
         }
+    }
+
+    /// Applies Preferences → "Show shots on the camera's screen" to the live camera. Not routed
+    /// through `run` for the same reason as `changeCaptureFolder`: an `isBusy` guard would drop the
+    /// change mid-shoot. The session actor queues it behind whatever command is in flight.
+    func cameraReviewPreferenceChanged() {
+        Task { await self.session.refreshCaptureTarget() }
     }
 
     /// Starts/stops the camera's live view feed. Not routed through `run`: live view is a
@@ -712,6 +726,7 @@ final class CameraViewModel: ObservableObject {
             captureCount += 1
         }
         lastCaptureURL = url
+        DriveSync.shared.enqueue(url, inProjectAt: CaptureLocation.directory)
         statusText = recoveredStops >= 0.25
             ? String(format: "HDR merged — %.1f stops of highlight recovered", recoveredStops)
             : "HDR merged — the scene already fitted in one exposure"
@@ -772,6 +787,38 @@ final class CameraViewModel: ObservableObject {
                 self.statusText = "\(updated.label): \(updated.current)"
             }
         }
+    }
+
+    /// Applies several settings as one change and reports what the camera actually ended up on.
+    ///
+    /// Each value is read back rather than trusted: the camera acknowledging a setting is not the
+    /// camera having applied it (see CLAUDE.md, three separate times). Returns the settings whose
+    /// read-back didn't match, so the caller can say so instead of claiming success. Throws only if
+    /// nothing could be attempted (busy, disconnected).
+    func applySettings(_ changes: [(path: String, value: String)], reason: String) async throws -> [String] {
+        guard isConnected else { throw GPhotoError.commandFailed("The camera isn't connected.") }
+        guard !isBusy else { throw GPhotoError.commandFailed("The camera is busy — try again in a moment.") }
+        isBusy = true
+        defer { isBusy = false }
+        FileHandle.appendLog("assistant: applying \(changes.map { "\($0.path)=\($0.value)" }.joined(separator: ", ")) — \(reason)")
+        var mismatched: [String] = []
+        for change in changes {
+            do {
+                let updated = try await session.updateSetting(change.path, to: change.value)
+                if let updated, let index = settings.firstIndex(where: { $0.id == updated.id }) {
+                    settings[index] = updated
+                }
+                if updated?.current != change.value {
+                    mismatched.append(change.path)
+                    FileHandle.appendLog("assistant: \(change.path) read back \(updated?.current ?? "nothing"), wanted \(change.value)")
+                }
+            } catch {
+                mismatched.append(change.path)
+                FileHandle.appendLog("assistant: \(change.path) failed — \(error.localizedDescription)")
+            }
+        }
+        settingsGeneration &+= 1
+        return mismatched
     }
 
     private func run(_ work: @escaping () async throws -> Void) {

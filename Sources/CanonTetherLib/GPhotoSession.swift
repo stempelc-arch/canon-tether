@@ -98,6 +98,29 @@ enum GPhotoError: LocalizedError {
     }
 }
 
+/// Preferences → "Show shots on the camera's screen". Off (the default) sends frames straight from
+/// the camera's RAM to the Mac, which is fastest but leaves the rear screen blank; on saves each
+/// frame to the card first so the camera reviews it as usual. See `GPhotoSession.applyCaptureTarget`.
+enum CameraReviewSetting {
+    static let key = "showShotsOnCamera"
+}
+
+/// Preferences → "Send only JPEGs to the Mac". The body shoots RAW+JPEG to its card; only the JPEG
+/// crosses the link and the RAW stays on the card for later. Made for Wi-Fi (EOS R5), where a
+/// 45 MP RAW costs several seconds a frame and a JPEG is what the shoot needs to review.
+///
+/// Two things together make it work, both in stock gphoto2: the capture target is forced to the
+/// card (a RAW left in the camera's RAM would be lost, not kept), and the shell is launched with
+/// `--keep-raw`, which makes both `capture-image-and-download` and `wait-event-and-download` fetch
+/// `.jpg` files and leave everything else where it is (gphoto2 `main.c` `save_captured_file`,
+/// `actions.c` event loop). Note that matches on the `.jpg` extension: HEIF (`.HIF`, the R5's HDR
+/// PQ mode) is left on the card too.
+enum CameraTransferSetting {
+    static let jpegOnlyKey = "jpegOnlyTransfer"
+
+    static var jpegOnly: Bool { UserDefaults.standard.bool(forKey: jpegOnlyKey) }
+}
+
 /// Owns a single persistent `gphoto2 --shell` process, so the camera's wired-LAN pairing dance
 /// (menu navigation + on-camera confirmation) only has to happen once per session instead of once
 /// per photo. A one-shot `Process` per command looks like a brand new client to the camera every
@@ -127,6 +150,9 @@ actor GPhotoSession {
     }()
 
     private static let candidatePaths = [
+        // Development only: the camera rehearsal harness points this at a stand-in gphoto2. Never
+        // set in normal use, so the shipped lookup order is unchanged.
+        ProcessInfo.processInfo.environment["CANONTETHER_GPHOTO2"],
         bundledRoot?.appendingPathComponent("bin/gphoto2").path,
         "/usr/local/bin/gphoto2",   // Homebrew on Intel
         "/opt/homebrew/bin/gphoto2" // Homebrew on Apple Silicon
@@ -371,6 +397,58 @@ actor GPhotoSession {
     /// Remembers where the camera answered last time, so a camera that doesn't announce itself can
     /// still be found on the next session (see `solicitCamera`).
     static let lastKnownIPKey = "lastKnownCameraIP"
+    /// The MAC the remembered address belonged to. On a direct cable an address is as good as an
+    /// identity; on Wi-Fi it is not — DHCP hands a departed camera's address to the next phone that
+    /// joins, which answers pings perfectly well and would cost a 100-second connect timeout.
+    static let lastKnownMACKey = "lastKnownCameraMAC"
+
+    /// Preferences → "Camera IP address", if one is set and answering. Typed by the photographer
+    /// from the camera's own screen, so it outranks every heuristic; if it doesn't answer, discovery
+    /// carries on as normal rather than the app getting stuck on a stale address.
+    private func typedCameraIP() -> String? {
+        guard let text = UserDefaults.standard.string(forKey: CameraAddress.userDefaultsKey),
+              let ip = CameraAddress.parse(text) else { return nil }
+        if isAnswering(ip) { return ip }
+        if discoveryLogCycle % Self.discoveryLogEvery == 0 {
+            log("discovery: typed camera address \(ip) isn't answering — trying automatic discovery")
+        }
+        return nil
+    }
+
+    private var firewallChecked = false
+    /// Shown in place of "Waiting for camera…", which would otherwise replace it at once.
+    private var firewallAdvice: String?
+
+    /// Says so if the Mac's firewall would stop Wi-Fi discovery hearing the camera. Once per
+    /// launch, and only for the bundled app — that is the path the firewall rules are keyed on.
+    private func checkFirewallOnce() {
+        guard !firewallChecked else { return }
+        firewallChecked = true
+        let tool = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+        let app = Bundle.main.bundlePath
+        guard app.hasSuffix(".app"),
+              let global = try? runOneShot(tool, ["--getglobalstate"]),
+              let state = try? runOneShot(tool, ["--getappblocked", app]) else { return }
+        let verdict = FirewallCheck.classify(globalState: global, appState: state)
+        log("firewall: \(verdict) (\(state.trimmingCharacters(in: .whitespacesAndNewlines)))")
+        firewallAdvice = verdict.advice
+        if let advice = verdict.advice { status(advice) }
+    }
+
+    /// A camera found by its own SSDP announcement of Canon's EOS Utility service — the Wi-Fi path
+    /// (EOS R5), where nothing about an address on a shared network says "camera". Announcement is
+    /// identity; a ping confirms it's still there rather than a stale announcement from an address
+    /// DHCP has since handed on. See `CameraAnnouncementListener`.
+    private func announcedCameraIP() -> String? {
+        let listener = CameraAnnouncementListener.shared
+        listener.start { message in FileHandle.appendLog(message) }
+        checkFirewallOnce()
+        listener.poll()
+        for ip in listener.recentCameras() where isAnswering(ip) {
+            return ip
+        }
+        return nil
+    }
 
     /// Where the camera is. Reads the ARP table, and if that's empty *solicits* a reply first.
     ///
@@ -385,9 +463,11 @@ actor GPhotoSession {
     /// CLAUDE.md is specifically a connect-then-close on port 15740. A ping was verified live
     /// against a mid-pairing camera — it answered, kept pairing, and connected immediately after.
     private func cameraIP() async -> String? {
+        if let typed = typedCameraIP() { return typed }
         if let known = networkCameraIP() { return known }
+        if let announced = announcedCameraIP() { return announced }
         solicitCamera()
-        let found = networkCameraIP()
+        let found = networkCameraIP() ?? announcedCameraIP()
         // Discovery used to log nothing at all, which made a 19.5-hour fruitless wait
         // indistinguishable from an absent camera: the log showed only "waiting for camera" with
         // no record of what was tried or what the ARP table held. Rate-limited so a long wait
@@ -525,6 +605,7 @@ actor GPhotoSession {
         let localInterfaces = linkLocalInterfaces()
         let pattern = Self.arpEntryPattern
         var candidates: [String] = []
+        var macByIP: [String: String] = [:]
         for line in arpOutput.split(separator: "\n") {
             let lineString = String(line)
             let nsLine = lineString as NSString
@@ -533,6 +614,7 @@ actor GPhotoSession {
             }
             let ip = nsLine.substring(with: match.range(at: 1))
             let mac = nsLine.substring(with: match.range(at: 2)).lowercased()
+            macByIP[ip] = mac
             let interface = Self.arpInterface(in: lineString)
             if let interface, !localInterfaces.isEmpty, !localInterfaces.contains(interface) { continue }
             if Self.canonOUIs.contains(where: { mac.hasPrefix($0) }) {
@@ -542,10 +624,16 @@ actor GPhotoSession {
         }
         // The address this camera was last reached at, if it is answering now. A remembered
         // address beats any heuristic: it is the one host known to have been the camera.
-        if let remembered = UserDefaults.standard.string(forKey: Self.lastKnownIPKey),
-           candidates.contains(remembered) || localInterfaces.isEmpty,
-           isAnswering(remembered) {
-            return remembered
+        if let remembered = UserDefaults.standard.string(forKey: Self.lastKnownIPKey) {
+            let vouched: Bool
+            if remembered.hasPrefix("169.254.") {
+                vouched = candidates.contains(remembered) || localInterfaces.isEmpty
+            } else {
+                // Wi-Fi: the address alone proves nothing on a shared network — the MAC must match.
+                let savedMAC = UserDefaults.standard.string(forKey: Self.lastKnownMACKey)
+                vouched = savedMAC != nil && macByIP[remembered] == savedMAC
+            }
+            if vouched, isAnswering(remembered) { return remembered }
         }
 
         // **No blanket fallback.** Returning "the first link-local address we can see" is what kept
@@ -560,6 +648,15 @@ actor GPhotoSession {
         guard !localInterfaces.isEmpty else { return nil }
         for ip in candidates where isAnswering(ip) { return ip }
         return nil
+    }
+
+    /// The MAC the ARP table currently holds for `ip`, lower-cased.
+    private func arpMAC(for ip: String) -> String? {
+        guard let output = try? runOneShot("/usr/sbin/arp", ["-an", ip]) else { return nil }
+        let ns = output as NSString
+        guard let match = Self.arpEntryPattern.firstMatch(in: output, range: NSRange(location: 0, length: ns.length)),
+              ns.substring(with: match.range(at: 1)) == ip else { return nil }
+        return ns.substring(with: match.range(at: 2)).lowercased()
     }
 
     /// Interfaces on which this Mac holds a 169.254 address.
@@ -673,7 +770,17 @@ actor GPhotoSession {
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binary)
-        proc.arguments = ["--port", port, "--shell"]
+        // `--keep`: never delete a downloaded file from the camera. With the capture target on
+        // "Memory card" (Preferences → show shots on the camera's screen) the card then keeps its
+        // own copy of every frame. With "Internal RAM" it changes nothing — libgphoto2's delete of
+        // a RAM capture (`capt*`) is a no-op, and the buffer is released by the driver's own
+        // transfer-complete after the download. A launch flag, so it can't vary per session.
+        // `--keep-raw` is a launch flag too, hence `refreshCaptureTarget` restarting the shell when
+        // the preference changes. See `CameraTransferSetting`.
+        let keepRaw = CameraTransferSetting.jpegOnly
+        proc.arguments = (keepRaw ? ["--keep", "--keep-raw"] : ["--keep"]) + ["--port", port, "--shell"]
+        shellKeepsRaw = keepRaw
+        rawOnlyDetector.reset()
         if let env = Self.environment(forBinary: binary) { proc.environment = env }
         // The interactive shell doesn't reliably honor --filename's full-path/pattern argument
         // the way the one-shot CLI does — downloads land as bare camera-side names (e.g.
@@ -720,7 +827,7 @@ actor GPhotoSession {
             let snapshot = buffer.snapshot()
             if snapshot.contains("Manufacturer:") {
                 buffer.clear()
-                await optimizeCaptureTarget()
+                await applyCaptureTarget()
                 return true
             }
             if snapshot.contains("Connection refused") || snapshot.contains("Timeout") || snapshot.contains("ERROR") {
@@ -775,41 +882,162 @@ actor GPhotoSession {
     private static let maxLoggedResponse = 240
 
     private static let captureTargetPath = "/main/settings/capturetarget"
+    private static let availableShotsPath = "/main/status/availableshots"
     // Names vary by body/firmware; match loosely rather than pin one exact string.
     private static let directTransferTargets = ["Internal RAM", "RAM", "Computer"]
+    private static let cardTargets = ["Memory card", "card"]
 
-    /// With `capturetarget` on "Memory card", the camera writes the file to the card first and
-    /// gphoto2 downloads it from there afterward — an extra round trip on top of the transfer
-    /// itself. Direct-to-RAM skips that. Best-effort and silent on failure: some bodies/modes
-    /// don't expose this property at all, which shouldn't block the connection.
-    private func optimizeCaptureTarget() async {
+    /// Where the camera puts each frame, chosen by Preferences → "Show shots on the camera's screen".
+    ///
+    /// - **Internal RAM** (default): the frame goes straight from the camera's buffer to the Mac and
+    ///   is never written to the card. Fastest, and needs no card — but Canon shows no image review
+    ///   for a frame sent this way, so the camera's rear screen stays blank after every shot.
+    /// - **Memory card**: the camera writes the frame to the card, reviews it on its own screen as
+    ///   usual, and gphoto2 downloads it from there. Slower by the card write, and the body won't
+    ///   fire without a card. With `--keep` the card also holds a second copy of the shoot.
+    ///
+    /// Safe to change mid-session: libgphoto2 applies `capturetarget` to the live camera at once
+    /// (`camera_canon_eos_update_capture_target`), so no reconnect — and on this body a reconnect
+    /// can mean re-pairing from the camera's screen, which a preference must never cost.
+    ///
+    /// Best-effort and silent on failure: some bodies/modes don't expose the property at all, which
+    /// shouldn't block the connection.
+    private func applyCaptureTarget() async {
+        connectWarnings.removeAll()
+        // JPEG-only transfer *requires* the card: with the target on RAM a RAW that isn't
+        // downloaded is simply dropped, so "keep RAW on the camera" would mean "lose every RAW".
+        let jpegOnly = CameraTransferSetting.jpegOnly
+        let wantCard = jpegOnly || UserDefaults.standard.bool(forKey: CameraReviewSetting.key)
         guard let output = try? await sendCommand(
             "get-config \(Self.captureTargetPath)",
             doneMarkers: ["END", "*** Error", "ERROR"],
             timeout: 10
         ), let setting = CameraSetting.parse(from: output, path: Self.captureTargetPath) else {
             log("capturetarget: not exposed by this camera/mode")
+            if jpegOnly { warn("Couldn't confirm the camera saves to its card — RAW files may not be kept. Check the camera.") }
             return
         }
-        guard let fast = setting.choices.first(where: { choice in
-            Self.directTransferTargets.contains { choice.localizedCaseInsensitiveContains($0) }
+        let candidates = wantCard ? Self.cardTargets : Self.directTransferTargets
+        guard let target = setting.choices.first(where: { choice in
+            candidates.contains { choice.localizedCaseInsensitiveContains($0) }
         }) else {
-            log("capturetarget: no direct-transfer choice among \(setting.choices), leaving at \(setting.current)")
+            log("capturetarget: no \(wantCard ? "card" : "direct-transfer") choice among \(setting.choices), leaving at \(setting.current)")
+            if jpegOnly {
+                warn("This camera can't save to its card while tethered — RAW files won't be kept. Turn off \"Send only JPEGs\" in Preferences.")
+            } else if wantCard {
+                warn("This camera can't save to its card while tethered — shots won't show on its screen")
+            }
             return
         }
-        guard setting.current != fast else {
-            log("capturetarget: already \(fast)")
-            return
+        if setting.current == target {
+            log("capturetarget: already \(target)")
+        } else {
+            log("capturetarget: switching from \(setting.current) to \(target)")
+            let result = try? await sendCommand(
+                "set-config \(Self.captureTargetPath)=\(target)",
+                doneMarkers: ["gphoto2:", "*** Error", "ERROR"],
+                timeout: 10
+            )
+            if let result, result.contains("*** Error") || result.contains("ERROR") {
+                log("capturetarget: set failed:\n\(result)")
+                warn(jpegOnly ? "Couldn't switch the camera to save to its card — RAW files won't be kept"
+                       : wantCard ? "Couldn't switch the camera to save to its card" : "Couldn't switch the camera back to direct transfer")
+                return
+            }
         }
-        log("capturetarget: switching from \(setting.current) to \(fast) for faster tethered transfer")
-        let result = try? await sendCommand(
-            "set-config \(Self.captureTargetPath)=\(fast)",
-            doneMarkers: ["gphoto2:", "*** Error", "ERROR"],
+        if wantCard { await warnIfNoCard() }
+        if jpegOnly { await checkQualityForJPEGOnly() }
+    }
+
+    /// JPEG-only transfer needs the body on RAW+JPEG. Says so at connect, before the first shot:
+    /// RAW only sends nothing (also caught per shot by `rawOnlyDetector`), and JPEG only keeps no
+    /// RAW on the card — which nothing else would notice until after the shoot.
+    private func checkQualityForJPEGOnly() async {
+        guard let output = try? await sendCommand(
+            "get-config \(Self.imageFormatPath)",
+            doneMarkers: ["END", "*** Error", "ERROR"],
             timeout: 10
-        )
-        if let result, result.contains("*** Error") || result.contains("ERROR") {
-            log("capturetarget: set failed:\n\(result)")
+        ), let setting = CameraSetting.parse(from: output, path: Self.imageFormatPath) else { return }
+        let verdict = ImageQualityCheck.classify(setting.current)
+        log("transfer: image quality \(setting.current) → \(verdict)")
+        switch verdict {
+        case .rawOnly:
+            warn("The camera is set to RAW only, so nothing will come to the Mac — set image quality to RAW+JPEG")
+        case .jpegOnly:
+            warn("The camera is set to JPEG only, so no RAW is being kept on the card — set image quality to RAW+JPEG")
+        case .rawAndJPEG, .unknown:
+            break
         }
+    }
+
+    /// With the target on the card, a body with no card (or a full one) refuses to fire — which
+    /// would look like the app's shutter had broken. Say so up front instead.
+    private func warnIfNoCard() async {
+        guard let output = try? await sendCommand(
+            "get-config \(Self.availableShotsPath)",
+            doneMarkers: ["END", "*** Error", "ERROR"],
+            timeout: 10
+        ), let setting = CameraSetting.parse(from: output, path: Self.availableShotsPath),
+              let shots = Int(setting.current.trimmingCharacters(in: .whitespaces)) else { return }
+        log("capturetarget: card reports \(shots) shots available")
+        if shots == 0 {
+            warn(CameraTransferSetting.jpegOnly
+                   ? "No room on the camera's card — RAW files are kept there, so insert a card with space"
+                   : "No room on the camera's card — insert a card or turn off \"Show shots on the camera's screen\" in Preferences")
+        }
+    }
+
+    /// Re-applies the capture target after the preference changes. If the camera isn't connected
+    /// there's nothing to do: `openShell` applies it on the next connect.
+    func refreshCaptureTarget() async {
+        guard isConnected, process?.isRunning == true else { return }
+        await applyCaptureTarget()
+        // `--keep-raw` can only be given at launch. Restart the shell so the change takes effect
+        // now rather than at some future reconnect — a preference that silently does nothing until
+        // the link drops is worse than a few seconds' reconnect. Taken under the command lock so no
+        // capture is cut off mid-download; the tether watch brings the session back up.
+        if shellKeepsRaw != CameraTransferSetting.jpegOnly {
+            await withCommandLock {
+                log("transfer: JPEG-only is now \(CameraTransferSetting.jpegOnly) — restarting the shell to apply it")
+                status("Applying the new transfer setting — reconnecting…")
+                closeShell()
+            }
+        }
+    }
+
+    /// Problems found while setting the camera up on connect (no card, wrong image quality, no
+    /// card target). The status line shows only the latest message, and connecting ends with
+    /// "Connected" — which used to replace these warnings the instant they appeared, caught by the
+    /// R5 rehearsal. `connectedStatus` shows the warning in its place.
+    private var connectWarnings: [String] = []
+
+    private func warn(_ message: String) {
+        connectWarnings.append(message)
+        status(message)
+    }
+
+    private var connectedStatus: String { connectWarnings.last ?? "Connected" }
+
+    /// Whether the running shell was launched with `--keep-raw`.
+    private var shellKeepsRaw = false
+    private var rawOnlyDetector = RawOnlyDetector()
+    private var lastRawOnlyWarning = Date.distantPast
+
+    /// Feeds one command's output to the RAW-only check. JPEG-only transfer receives nothing at all
+    /// from a body set to RAW only, which from here is indistinguishable from nobody shooting —
+    /// so notice the RAWs arriving without their JPEGs and say so.
+    private func noteFilesLeftOnCamera(in output: String) -> [String] {
+        guard shellKeepsRaw else { return [] }
+        let kept = CaptureOutput.filesLeftOnCamera(in: output)
+        for name in kept { rawOnlyDetector.keptOnCamera(name) }
+        if !kept.isEmpty { log("transfer: left on the card: \(kept.joined(separator: ", "))") }
+        let overdue = rawOnlyDetector.overdue()
+        if !overdue.isEmpty, Date().timeIntervalSince(lastRawOnlyWarning) > 60 {
+            lastRawOnlyWarning = Date()
+            log("transfer: no JPEG arrived for \(overdue.joined(separator: ", "))")
+            status("The camera is saving RAW only, so nothing is coming to the Mac — set image quality to RAW+JPEG")
+        }
+        return kept
     }
 
     private func closeShell() {
@@ -975,8 +1203,11 @@ actor GPhotoSession {
                         // Remember where it answered: next session can solicit this address
                         // directly rather than waiting for an announcement that may never come.
                         UserDefaults.standard.set(ip, forKey: Self.lastKnownIPKey)
+                        if let mac = arpMAC(for: ip) {
+                            UserDefaults.standard.set(mac, forKey: Self.lastKnownMACKey)
+                        }
                         markConnected(true)
-                        status("Connected")
+                        status(connectedStatus)
                         return
                     }
                     // A failed attempt against a link-local address that's since gone stale (the
@@ -1015,7 +1246,7 @@ actor GPhotoSession {
                 // delays noticing the network camera come back.
                 if waited % 10 == 0, let usbPort = usbCameraPort(binary), await openShell(port: usbPort) {
                     markConnected(true)
-                    status("Connected")
+                    status(connectedStatus)
                     return
                 }
                 // The pill only needs the state; the running second count stays in the log.
@@ -1023,9 +1254,9 @@ actor GPhotoSession {
                 // camera that never appears is nearly always powered off, on the wrong connection
                 // profile, or on a dead cable, and none of that is visible from in here.
                 if waited == 0 {
-                    status("Waiting for camera…")
+                    status(firewallAdvice ?? "Waiting for camera…")
                 } else if waited == Self.waitingHintDelay {
-                    status("Waiting for camera — check it's powered on and set to the wired-LAN profile")
+                    status(firewallAdvice ?? "Waiting for camera — check it's on and in EOS Utility mode (wired LAN or Wi-Fi)")
                 }
                 if waited % 5 == 0 {
                     log("waiting for camera to appear (\(waited)s)...")
@@ -1205,6 +1436,10 @@ actor GPhotoSession {
     }
 
     private static let stagingDirectory: URL = {
+        // Development only, alongside CANONTETHER_GPHOTO2: keeps a rehearsal out of the real cache.
+        if let override = ProcessInfo.processInfo.environment["CANONTETHER_STAGING"] {
+            return URL(fileURLWithPath: override)
+        }
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         return base.appendingPathComponent("CanonTether/incoming")
@@ -1271,6 +1506,8 @@ actor GPhotoSession {
                 quiet: true
             )
             let files = CaptureOutput.savedFilenames(in: output)
+            let keptOnCard = noteFilesLeftOnCamera(in: output)
+            if !keptOnCard.isEmpty { lastFrameAt = Date() }
             // Frames arriving means the photographer is shooting, so stay in the short, responsive
             // window for a while; going quiet relaxes it again and hands the body back.
             if !files.isEmpty { lastFrameAt = Date() }
@@ -1406,6 +1643,7 @@ actor GPhotoSession {
         // current at this instant — which is what makes switching projects free.
         let downloadedURL = Self.stagingDirectory.appendingPathComponent(downloadedName)
         guard FileManager.default.fileExists(atPath: downloadedURL.path) else { return nil }
+        rawOnlyDetector.received(downloadedName)
         // While a focus bracket is running every frame belongs to that bracket, so they land in the
         // bracket's own subfolder instead of the project root. That includes a frame fired from the
         // body's own shutter mid-bracket — grouping it with the bracket is the right call, since a
@@ -1444,7 +1682,12 @@ actor GPhotoSession {
             // Before the gallery hears about the file, not after: embedding rewrites a JPEG by
             // swapping in a new file, and a Finder tag (flag, focus verdict) written to the old one
             // in between would be lost with it. The merged image carries the credit for a bracket.
-            if let sidecar = CaptureMetadataWriter.stamp(finalURL, log: log) { mirrorToBackups(sidecar) }
+            let sidecar = CaptureMetadataWriter.stamp(finalURL, log: log)
+            if let sidecar { mirrorToBackups(sidecar) }
+            // Google Drive gets the photographs, not a bracket's hidden source frames: those are
+            // working material for the merge, and the merged image is sent when it is registered.
+            DriveSync.enqueue(finalURL, inProjectAt: captureDirectory)
+            if let sidecar { DriveSync.enqueue(sidecar, inProjectAt: captureDirectory) }
         }
         mirrorToBackups(finalURL)
         // Bracket frames are deliberately not published to the gallery: the merged TIFF is what the
@@ -1937,9 +2180,13 @@ actor GPhotoSession {
                 timeout: 60
             )
             let names = CaptureOutput.savedFilenames(in: output)
+            let keptOnCard = noteFilesLeftOnCamera(in: output)
             if !names.isEmpty {
                 return names.compactMap { importDownloaded($0) }
             }
+            // JPEG-only transfer: the shot was taken and its RAW kept on the card. The JPEG may
+            // simply land after this command returned, in which case the tether watch brings it in.
+            if !keptOnCard.isEmpty { return [] }
             // The camera is momentarily busy finishing another frame (often right after a physical-
             // shutter shot): "-110 I/O in progress" / "Could not capture". Back off and retry.
             if output.contains("I/O in progress") || output.contains("Could not capture") {
@@ -3883,8 +4130,14 @@ private final class OutputBuffer: @unchecked Sendable {
 }
 
 extension FileHandle {
-    private static let logURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Logs/CanonTether.log")
+    private static let logURL: URL = {
+        // Development only, alongside CANONTETHER_GPHOTO2: a rehearsal logs to its own file.
+        if let override = ProcessInfo.processInfo.environment["CANONTETHER_LOG"] {
+            return URL(fileURLWithPath: override)
+        }
+        return FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/CanonTether.log")
+    }()
 
     /// Rotate once the log passes this size: current → .old (replacing the previous .old), so at
     /// most ~2x this ever sits on disk. Without a cap the file grows for the life of the install
