@@ -17,6 +17,11 @@ config = {
   "/main/imgsettings/imageformat": [st("quality", "RAW + Large Fine JPEG"),
       ["Large Fine JPEG", "Large Normal JPEG", "RAW", "cRAW", "RAW + Large Fine JPEG", "cRAW + Large Fine JPEG"]],
   "/main/imgsettings/iso": ["400", ["Auto", "100", "200", "400", "800"]],
+  # EVF output device. Over PTP/IP an R5 defaults to the rear screen only and then refuses every
+  # preview (0xA102 Camera Not Ready) until the computer is included — gphoto/gphoto2#356.
+  # libgphoto2 reports Auto power off as a bare number (TEXT); 0 = disabled.
+  "autopoweroff": [st("autopoweroff", "60"), None],
+  "output": ["TFT", ["TFT", "PC", "TFT + PC", "MOBILE", "TFT + MOBILE", "PC + MOBILE", "TFT + PC + MOBILE", "MOBILE2"]],
 }
 counter = int(st("counter", "0"))
 def prompt():
@@ -63,6 +68,9 @@ for raw in sys.stdin:
     if cmd == "exit": break
     if cmd == "summary":
         print("Camera summary:\nManufacturer: Canon Inc.\nModel: %s\n  Version: 1.1.0\n  Serial Number: 012345678901" % st("model", "Canon EOS R5"))
+    elif cmd == "list-config":
+        for path in config:
+            print(path if path.startswith("/main/") else "/main/settings/" + path)
     elif cmd == "get-config":
         entry = config.get(arg)
         if entry is None:
@@ -76,6 +84,13 @@ for raw in sys.stdin:
         path, _, value = arg.partition("=")
         if path in config: config[path][0] = value
         else: print("*** Error (-2: 'Bad parameters') ***")
+    elif cmd == "capture-preview":
+        if "PC" not in config["output"][0].split(" + "):
+            log("PREVIEW refused (output %s)" % config["output"][0])
+            print("*** Error (-1: 'Unspecified error') ***\nERROR: Could not capture preview.")
+        else:
+            write_file("capture_preview.jpg"); log("PREVIEW sent")
+            print("Saving file as capture_preview.jpg")
     elif cmd == "capture-image-and-download":
         time.sleep(0.4)
         for l in capture_output(files_for_shot()): print(l)

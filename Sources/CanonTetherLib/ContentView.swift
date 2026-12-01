@@ -24,6 +24,10 @@ public struct ContentView: View {
     /// client's review. Focus stacking, HDR and timelapse are specialist jobs, and every button for
     /// one is a button the everyday photographer has to read past.
     @AppStorage(AdvancedMode.key) private var advancedMode = false
+    // Observed only so the column appears and disappears the moment a switch changes.
+    @AppStorage(InspectorLayout.cameraSettingsKey) private var showCameraSettings = true
+    @AppStorage(InspectorLayout.scopesKey) private var showScopes = true
+    @AppStorage(ShotAssistant.enabledKey) private var showAssistant = true
 
     public init() {}
 
@@ -43,6 +47,8 @@ public struct ContentView: View {
                 captureColumn
                     .frame(minWidth: 600, maxWidth: .infinity)
 
+                // With every part switched off there is no column at all: review only.
+                if showCameraSettings || showScopes || showAssistant {
                 InspectorPanel(viewModel: viewModel, analysis: analysis, assistant: assistant,
                                previewURL: reviewModel.mainViewerURL(in: viewModel.captures))
                     // HSplitView settles at one end of this range rather than at `idealWidth`, and
@@ -51,6 +57,7 @@ public struct ContentView: View {
                     // bounded by this width) big enough to read. Drag the divider to hand the width
                     // back to the photo; 344 is the narrowest the settings rows still fit whole at.
                     .frame(minWidth: 344, idealWidth: 480, maxWidth: 560)
+                }
             }
 
             Divider()
@@ -166,7 +173,11 @@ public struct ContentView: View {
         // for is useless — which is how Live View came to be hidden once already.
 
         // MARK: The camera
+        // Hidden entirely over Wi-Fi, which is review only: the photographer shoots on the body and
+        // this window just receives the photos. Offering a shutter or live view there would be
+        // offering control the connection is deliberately not used for.
         ToolbarItemGroup(placement: .primaryAction) {
+          if !viewModel.isReviewOnly {
             Button {
                 viewModel.toggleLiveView()
             } label: {
@@ -213,6 +224,7 @@ public struct ContentView: View {
             }
 
             toolbarSeparator
+          }
         }
 
         // MARK: What the client sees
@@ -330,7 +342,13 @@ public struct ContentView: View {
         let url = viewModel.timelapsePreview ?? reviewModel.mainViewerURL(in: viewModel.captures)
         return VStack(spacing: 0) {
             if !viewModel.isConnected {
-                ReconnectBanner(status: viewModel.statusText)
+                ReconnectBanner(status: viewModel.statusText, link: viewModel.cameraLink)
+            }
+            if let problem = viewModel.imageQualityProblem {
+                ImageQualityBanner(problem: problem)
+            }
+            if viewModel.isConnected, !viewModel.cameraNotices.isEmpty {
+                CameraNoticeBanner(notices: viewModel.cameraNotices) { viewModel.dismissCameraNotices() }
             }
             if let warning = viewModel.diskWarning {
                 DiskSpaceBanner(warning: warning)
@@ -1013,7 +1031,15 @@ private struct MetaBar: View {
 /// one action that brings it back — re-entering pairing mode — while the app auto-reconnects.
 private struct ReconnectBanner: View {
     let status: String
+    /// How the camera was attached when it went. Wi-Fi gets Wi-Fi advice and no cable setup.
+    let link: CameraLink?
     @State private var showingNetworkSetup = false
+
+    private var hint: String {
+        link == .wifi
+            ? "On the camera, open Remote control (EOS Utility) again if it says it's disconnected."
+            : "On the camera, re-enter the EOS Utility (wired-LAN) pairing screen."
+    }
 
     // `status` already carries the live wait/connect wording ("Waiting for camera…",
     // "Connecting to camera…"); using it as the title (instead of a fixed "Waiting for camera")
@@ -1028,7 +1054,7 @@ private struct ReconnectBanner: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
                     .font(.callout.weight(.semibold))
-                Text("On the camera, re-enter the EOS Utility (wired-LAN) pairing screen.")
+                Text(hint)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -1038,9 +1064,11 @@ private struct ReconnectBanner: View {
             // link) waits indefinitely for an address it will never get. Manual settings skip that
             // negotiation entirely — this surfaces the exact values to type in, computed from the
             // Mac's own self-assigned address on the same cable.
-            Button("Manual Setup…") { showingNetworkSetup = true }
-                .controlSize(.small)
-            Image(systemName: "cable.connector.slash")
+            if link != .wifi {
+                Button("Manual Setup…") { showingNetworkSetup = true }
+                    .controlSize(.small)
+            }
+            Image(systemName: link == .wifi ? "wifi.exclamationmark" : "cable.connector.slash")
                 .foregroundStyle(.orange)
         }
         .padding(.horizontal, 16)
@@ -1050,6 +1078,70 @@ private struct ReconnectBanner: View {
         .sheet(isPresented: $showingNetworkSetup) {
             CameraNetworkSetupView()
         }
+    }
+}
+
+/// A camera image-quality setting that stops photos reaching the Mac (RAW only, with JPEG-only
+/// transfer) or stops RAWs being kept (JPEG only). A banner for the same reason as the disk one:
+/// the status line is overwritten by the next event, and with RAW only there *is* no next event —
+/// the window just stays empty, which looks exactly like nobody shooting.
+private struct ImageQualityBanner: View {
+    let problem: ImageQualityProblem
+
+    private var tint: Color { problem == .rawOnly ? .red : .orange }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(problem.title)
+                    .font(.callout.weight(.semibold))
+                Text(problem.message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(tint.opacity(0.12))
+        .overlay(alignment: .bottom) { Divider() }
+        .help("Checked when the camera connects and on every shot. Clears itself once the camera is on RAW+JPEG.")
+    }
+}
+
+/// Things found while setting the camera up on connect that the photographer should fix on the
+/// body. Dismissable, unlike the image-quality banner: these are risks, not "nothing is arriving".
+private struct CameraNoticeBanner: View {
+    let notices: [String]
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Check the camera")
+                    .font(.callout.weight(.semibold))
+                ForEach(notices, id: \.self) { notice in
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer()
+            Button("Dismiss", action: dismiss)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.12))
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
 
@@ -1546,6 +1638,8 @@ private struct PreferencesView: View {
     @AppStorage(CameraTransferSetting.jpegOnlyKey) private var jpegOnlyTransfer = false
     @AppStorage(CameraAddress.userDefaultsKey) private var typedCameraIP = ""
     @AppStorage(ShotAssistant.enabledKey) private var assistantEnabled = true
+    @AppStorage(InspectorLayout.cameraSettingsKey) private var showCameraSettings = true
+    @AppStorage(InspectorLayout.scopesKey) private var showScopes = true
     @State private var backups: [CaptureBackup.Destination] = BackupSettings.load()
 
     @State private var namingPattern = UserDefaults.standard.string(forKey: NamingSettings.templateKey)
@@ -1666,10 +1760,11 @@ private struct PreferencesView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
 
-        Divider()
-
         // Grouped only to stay under the view builder's ten-child limit.
         Group {
+            Divider()
+            sidePanelSection
+            Divider()
             cameraReviewSection
             Divider()
             captureFolderSection
@@ -1816,16 +1911,30 @@ private struct PreferencesView: View {
 
     // MARK: Review
 
-    private var assistantSection: some View {
+    /// The right-hand column, part by part. All three off is the stripped-down review-only window.
+    private var sidePanelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $assistantEnabled) {
-                Text("Shot Assistant").font(.headline)
-            }
-            Text("After each shot the assistant checks focus, motion blur, exposure and noise against the settings it was taken at, and tells you what to change — on the camera, with one click, or in the light. Good Shots Only in the toolbar uses the same judgement to cull for review.")
+            Text("Side Panel").font(.headline)
+            Toggle("Camera settings", isOn: $showCameraSettings)
+            Toggle("Shot Assistant", isOn: $assistantEnabled)
+            Toggle("Scopes", isOn: $showScopes)
+            Text(sidePanelCaption)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private var sidePanelCaption: String {
+        if !showCameraSettings && !assistantEnabled && !showScopes {
+            return "Review only: the side panel is hidden and the photo gets the whole window. Shooting, live view, downloads and the client screen all work as usual, and settings are changed on the camera itself."
+        }
+        var text = "Hiding a part only hides it — the camera's own dials and buttons always work, and shots keep downloading as usual."
+        if assistantEnabled {
+            text += " The Shot Assistant checks focus, motion blur, exposure and noise after each shot and tells you what to change."
+        }
+        text += " Good Shots Only in the toolbar keeps working whichever parts are shown."
+        return text
     }
 
     @ViewBuilder
@@ -1853,9 +1962,6 @@ private struct PreferencesView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
 
-        Divider()
-
-        assistantSection
     }
 
     // MARK: Updates

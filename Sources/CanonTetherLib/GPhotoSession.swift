@@ -325,6 +325,144 @@ actor GPhotoSession {
         continuation.yield(isConnected)
     }
 
+    // MARK: How the camera is attached, and the Wi-Fi it was found on
+
+    /// The link of the current or most recent connection. Kept after a drop, so the waiting state
+    /// can still say *which* way the camera was attached when it went.
+    private(set) var link: CameraLink?
+    private var linkContinuation: AsyncStream<CameraLink>.Continuation?
+
+    nonisolated func linkStream() -> AsyncStream<CameraLink> {
+        AsyncStream { continuation in
+            Task { await self.setLinkContinuation(continuation) }
+        }
+    }
+
+    private func setLinkContinuation(_ continuation: AsyncStream<CameraLink>.Continuation) {
+        linkContinuation = continuation
+        if let link { continuation.yield(link) }
+    }
+
+    /// Records how a fresh connection is attached. On Wi-Fi it also notes which network the Mac
+    /// reached the camera on, so a later drop can be told apart from the Mac wandering off it.
+    private func noteConnected(port: String) {
+        let link = CameraLink.classify(port: port)
+        self.link = link
+        linkContinuation?.yield(link)
+        wifiDepartureAdvice = nil
+        // A wired or USB session keeps the remembered Wi-Fi network: the R5 may be back tomorrow.
+        guard link == .wifi else { return }
+        let ip = String(port.dropFirst("ptpip:".count))
+        hadWiFiSession = true
+        if let route = try? runOneShot("/sbin/route", ["-n", "get", ip]),
+           let interface = WiFiDeparture.parseRouteInterface(route),
+           case .joined(let name) = wifiAssociation(of: interface) {
+            // Remembered across launches, so a Mac that starts the day on the venue's Wi-Fi can
+            // still be told the camera's network is in range.
+            cameraWiFiInterface = interface
+            cameraWiFiNetwork = name
+        }
+        log("link: Wi-Fi via \(cameraWiFiInterface ?? "?") on network \(cameraWiFiNetwork ?? "unknown") — review only")
+    }
+
+    static let cameraWiFiNetworkKey = "cameraWiFiNetwork"
+    static let cameraWiFiInterfaceKey = "cameraWiFiInterface"
+
+    private var cameraWiFiInterface: String? {
+        get { UserDefaults.standard.string(forKey: Self.cameraWiFiInterfaceKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.cameraWiFiInterfaceKey) }
+    }
+    private var cameraWiFiNetwork: String? {
+        get { UserDefaults.standard.string(forKey: Self.cameraWiFiNetworkKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.cameraWiFiNetworkKey) }
+    }
+    /// Whether a Wi-Fi camera was connected earlier in this launch (see `WiFiDeparture.advice`).
+    private var hadWiFiSession = false
+    /// A scan takes ~4 s and briefly takes the radio off-channel, so it is not run every cycle.
+    private var lastWiFiScan = Date.distantPast
+    private var lastScanSawCamera: Bool?
+    private static let wifiScanInterval: TimeInterval = 30
+    private static let airportTool =
+        "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport"
+    /// Shown in place of "Waiting for camera…" while the Mac is off the camera's network.
+    private var wifiDepartureAdvice: String?
+
+    private func wifiAssociation(of interface: String) -> WiFiDeparture.Association {
+        guard let output = try? runOneShot("/usr/sbin/networksetup", ["-getairportnetwork", interface]) else {
+            return .unknown
+        }
+        return WiFiDeparture.parseAssociation(output)
+    }
+
+    /// While waiting: is the Mac off the camera's network, and is that network even there? Says so
+    /// the moment it is noticed, and goes back to the ordinary wording once the Mac rejoins.
+    private func checkWiFiDeparture() {
+        guard let interface = cameraWiFiInterface, let network = cameraWiFiNetwork else { return }
+        let association = wifiAssociation(of: interface)
+        if case .joined(network) = association {
+            lastScanSawCamera = nil
+        } else if association != .unknown, Date().timeIntervalSince(lastWiFiScan) > Self.wifiScanInterval,
+                  FileManager.default.isExecutableFile(atPath: Self.airportTool) {
+            lastWiFiScan = Date()
+            if let scan = try? runOneShot(Self.airportTool, ["-s"], timeout: 10) {
+                lastScanSawCamera = WiFiDeparture.scanContains(network, scanOutput: scan)
+            }
+        }
+        let advice = WiFiDeparture.advice(cameraNetwork: network, now: association,
+                                          cameraNetworkVisible: lastScanSawCamera,
+                                          hadSession: hadWiFiSession)
+        guard advice != wifiDepartureAdvice else { return }
+        wifiDepartureAdvice = advice
+        log("link: Wi-Fi now \(association) (camera network \(cameraWiFiNetwork ?? "unknown"))")
+        status(advice ?? waitingStatus)
+    }
+
+    /// Once a Wi-Fi camera is connected: record what it exposes (once per launch — the R5's
+    /// config paths have never been seen, and a second gphoto2 can't be run to look while the app
+    /// holds the camera), and warn if it is set to power itself off.
+    private func checkWiFiCameraOnConnect() async {
+        await logConfigList()
+        guard let output = try? await sendCommand(
+            "get-config \(AutoPowerOff.configName)",
+            doneMarkers: ["END", "*** Error", "ERROR"],
+            timeout: 10
+        ), let setting = CameraSetting.parse(from: output, path: AutoPowerOff.configName) else {
+            log("power: \(AutoPowerOff.configName) not reported by this camera")
+            return
+        }
+        let enabled = AutoPowerOff.isEnabled(setting.current)
+        log("power: \(AutoPowerOff.configName) = \(setting.current) (choices \(setting.choices)) → enabled \(enabled.map { "\($0)" } ?? "unknown")")
+        if enabled == true { warn(AutoPowerOff.advice) }
+    }
+
+    private var waitingStatus: String {
+        wifiDepartureAdvice ?? firewallAdvice ?? "Waiting for camera…"
+    }
+
+    // MARK: Image-quality problems (JPEG-only transfer)
+
+    private var imageQualityProblem: ImageQualityProblem?
+    private var imageQualityContinuation: AsyncStream<ImageQualityProblem?>.Continuation?
+
+    /// Emits the current image-quality problem, or nil once it is resolved.
+    nonisolated func imageQualityStream() -> AsyncStream<ImageQualityProblem?> {
+        AsyncStream { continuation in
+            Task { await self.setImageQualityContinuation(continuation) }
+        }
+    }
+
+    private func setImageQualityContinuation(_ continuation: AsyncStream<ImageQualityProblem?>.Continuation) {
+        imageQualityContinuation = continuation
+        continuation.yield(imageQualityProblem)
+    }
+
+    private func setImageQualityProblem(_ problem: ImageQualityProblem?) {
+        guard problem != imageQualityProblem else { return }
+        imageQualityProblem = problem
+        log("transfer: image-quality problem → \(problem.map { "\($0)" } ?? "none")")
+        imageQualityContinuation?.yield(problem)
+    }
+
     /// Single choke point for the connection flag so every up/down transition is broadcast.
     private func markConnected(_ connected: Bool) {
         guard connected != isConnected else { return }
@@ -504,8 +642,29 @@ actor GPhotoSession {
     /// wedging a working setup for several minutes. Only a camera we have no record of pairing
     /// with needs that instruction; pairing itself is camera-driven by Canon's design, so the
     /// advice matters.
+    /// A Wi-Fi camera this Mac has never connected to: the first connection is when the body asks
+    /// to pair. Recognised by MAC, since on Wi-Fi an address says nothing about which device it is.
+    private func isFirstWiFiPairing(_ ip: String) -> Bool {
+        guard !ip.hasPrefix("169.254.") else { return false }
+        let defaults = UserDefaults.standard
+        // The MAC decides when both sides are known; without one, the address it last answered at.
+        if let known = defaults.string(forKey: Self.lastKnownMACKey), let current = arpMAC(for: ip) {
+            return current != known
+        }
+        return defaults.string(forKey: Self.lastKnownIPKey) != ip
+    }
+
+    /// What pairing over Wi-Fi actually takes, per gphoto/gphoto2#356 (EOS R5): the body asks for
+    /// OK while gphoto2 is mid-handshake, and gphoto2 usually gives up waiting before it is
+    /// pressed. The pairing still completes, but the camera then shows "Err 11" and refuses further
+    /// attempts until its connection screen is opened again — after which it accepts the now-paired
+    /// Mac without asking. The connect loop keeps retrying, so re-opening the screen is all it takes.
+    static let wifiPairingGuidance =
+        "Pairing — press OK on the camera when it asks. If it then shows Err 11, choose Remote control (EOS Utility) on the camera again and select this Mac"
+
     private func pairingGuidance() -> String {
-        UserDefaults.standard.string(forKey: Self.lastKnownIPKey) == nil
+        if let ip = connectingIP, isFirstWiFiPairing(ip) { return Self.wifiPairingGuidance }
+        return UserDefaults.standard.string(forKey: Self.lastKnownIPKey) == nil
             ? "Camera needs pairing — press “Start pairing devices” on the camera"
             : "Reconnecting to the camera — no action needed on the camera"
     }
@@ -698,6 +857,17 @@ actor GPhotoSession {
         let stderr = Pipe()
         process.standardOutput = stdout
         process.standardError = stderr
+        // Exit is learned from the termination handler, never from `waitUntilExit()`. Caught in the
+        // R5 rehearsal (2026-12-01): `waitUntilExit()` spun a run loop at 100% CPU for minutes on an
+        // `arp`/`ifconfig` child that had *already exited and been reaped* — Foundation never cleared
+        // `isRunning`. Because this runs on the session actor, that froze discovery and every
+        // reconnect with it, silently and indefinitely. A semaphore with a deadline cannot hang.
+        let exited = DispatchSemaphore(value: 0)
+        let exitStatus = ExitStatusBox()
+        process.terminationHandler = { finished in
+            exitStatus.set(finished.terminationStatus)
+            exited.signal()
+        }
         try process.run()
         // Registered like the shell is: a `gphoto2 --auto-detect` wedged in a USB ioctl at quit
         // time would otherwise be reparented to launchd still holding its claim on the camera —
@@ -734,14 +904,24 @@ actor GPhotoSession {
         // block waitUntilExit() — and this whole actor — forever. Escalate to SIGKILL.
         let killer = DispatchWorkItem { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 3, execute: killer)
-        process.waitUntilExit()
+        // The watchdog and killer fire at `timeout` and `timeout + 3`; past that, the exit was missed
+        // rather than slow.
+        let finished = exited.wait(timeout: .now() + timeout + 6) == .success
         watchdog.cancel()
         killer.cancel()
-        readGroup.wait()
-        let outData = results[0] as! Data
-        let errData = results[1] as! Data
+        if !finished {
+            log("runOneShot: \((executablePath as NSString).lastPathComponent) never reported exiting — abandoning it")
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            // Closing our ends unblocks the readers if a stray grandchild still holds the pipes.
+            try? outHandle.close()
+            try? errHandle.close()
+        }
+        // Bounded for the same reason: a grandchild inheriting the pipes would hold them open.
+        _ = readGroup.wait(timeout: .now() + 2)
+        let outData = results[0] as? Data ?? Data()
+        let errData = results[1] as? Data ?? Data()
         let output = (String(data: outData, encoding: .utf8) ?? "") + (String(data: errData, encoding: .utf8) ?? "")
-        guard process.terminationStatus == 0 else {
+        guard finished, exitStatus.value == 0 else {
             throw GPhotoError.commandFailed(output)
         }
         return output
@@ -904,6 +1084,8 @@ actor GPhotoSession {
     /// shouldn't block the connection.
     private func applyCaptureTarget() async {
         connectWarnings.removeAll()
+        cameraNotices.removeAll()
+        cameraNoticesContinuation?.yield(cameraNotices)
         // JPEG-only transfer *requires* the card: with the target on RAM a RAW that isn't
         // downloaded is simply dropped, so "keep RAW on the camera" would mean "lose every RAW".
         let jpegOnly = CameraTransferSetting.jpegOnly
@@ -946,7 +1128,7 @@ actor GPhotoSession {
             }
         }
         if wantCard { await warnIfNoCard() }
-        if jpegOnly { await checkQualityForJPEGOnly() }
+        if jpegOnly { await checkQualityForJPEGOnly() } else { setImageQualityProblem(nil) }
     }
 
     /// JPEG-only transfer needs the body on RAW+JPEG. Says so at connect, before the first shot:
@@ -962,10 +1144,14 @@ actor GPhotoSession {
         log("transfer: image quality \(setting.current) → \(verdict)")
         switch verdict {
         case .rawOnly:
-            warn("The camera is set to RAW only, so nothing will come to the Mac — set image quality to RAW+JPEG")
+            setImageQualityProblem(.rawOnly)
+            warn("The camera is set to RAW only, so nothing will come to the Mac — set image quality to RAW+JPEG", banner: false)
         case .jpegOnly:
-            warn("The camera is set to JPEG only, so no RAW is being kept on the card — set image quality to RAW+JPEG")
-        case .rawAndJPEG, .unknown:
+            setImageQualityProblem(.jpegOnly)
+            warn("The camera is set to JPEG only, so no RAW is being kept on the card — set image quality to RAW+JPEG", banner: false)
+        case .rawAndJPEG:
+            setImageQualityProblem(nil)
+        case .unknown:
             break
         }
     }
@@ -1011,9 +1197,32 @@ actor GPhotoSession {
     /// R5 rehearsal. `connectedStatus` shows the warning in its place.
     private var connectWarnings: [String] = []
 
-    private func warn(_ message: String) {
+    /// `banner: false` for problems that already have a banner of their own (image quality).
+    private func warn(_ message: String, banner: Bool = true) {
         connectWarnings.append(message)
+        if banner {
+            cameraNotices.append(message)
+            cameraNoticesContinuation?.yield(cameraNotices)
+        }
         status(message)
+    }
+
+    /// Connect-time warnings for the banner shown while connected. The status line is only on
+    /// screen while the camera is *dis*connected (inside the reconnect banner), so until this
+    /// existed every one of these — no card space, no card target, Auto power off — was logged and
+    /// never seen.
+    private var cameraNotices: [String] = []
+    private var cameraNoticesContinuation: AsyncStream<[String]>.Continuation?
+
+    nonisolated func cameraNoticesStream() -> AsyncStream<[String]> {
+        AsyncStream { continuation in
+            Task { await self.setCameraNoticesContinuation(continuation) }
+        }
+    }
+
+    private func setCameraNoticesContinuation(_ continuation: AsyncStream<[String]>.Continuation) {
+        cameraNoticesContinuation = continuation
+        continuation.yield(cameraNotices)
     }
 
     private var connectedStatus: String { connectWarnings.last ?? "Connected" }
@@ -1030,8 +1239,14 @@ actor GPhotoSession {
         guard shellKeepsRaw else { return [] }
         let kept = CaptureOutput.filesLeftOnCamera(in: output)
         for name in kept { rawOnlyDetector.keptOnCamera(name) }
-        if !kept.isEmpty { log("transfer: left on the card: \(kept.joined(separator: ", "))") }
+        if !kept.isEmpty {
+            log("transfer: left on the card: \(kept.joined(separator: ", "))")
+            // A RAW on the card is proof the body is saving RAW again.
+            if imageQualityProblem == .jpegOnly { setImageQualityProblem(nil) }
+        }
         let overdue = rawOnlyDetector.overdue()
+        // The banner is set on every overdue RAW; only the log and status line are rate-limited.
+        if !overdue.isEmpty { setImageQualityProblem(.rawOnly) }
         if !overdue.isEmpty, Date().timeIntervalSince(lastRawOnlyWarning) > 60 {
             lastRawOnlyWarning = Date()
             log("transfer: no JPEG arrived for \(overdue.joined(separator: ", "))")
@@ -1159,7 +1374,7 @@ actor GPhotoSession {
             // reset is grabbed promptly.
             if var ip = await cameraIP() {
                 log("found camera at \(ip), connecting...")
-                status("Connecting to camera…")
+                status(isFirstWiFiPairing(ip) ? Self.wifiPairingGuidance : "Connecting to camera…")
                 var probeFailures = 0
                 for attempt in 1...Self.connectRetryAttempts {
                     // Only probe-then-disconnect once this session has proven the camera is already
@@ -1196,8 +1411,12 @@ actor GPhotoSession {
                         }
                         probeFailures = 0
                     }
-                    log("attempt \(attempt)/\(Self.connectRetryAttempts): connecting to ptpip:\(ip)")
+                    connectingIP = ip
+                log("attempt \(attempt)/\(Self.connectRetryAttempts): connecting to ptpip:\(ip)")
                     if await openShell(port: "ptpip:\(ip)") {
+                        connectedIP = ip
+                        noteConnected(port: "ptpip:\(ip)")
+                        viewfinderOutputChecked = false
                         consecutiveRefusals = 0
                         lastConnectRefused = false
                         // Remember where it answered: next session can solicit this address
@@ -1207,6 +1426,7 @@ actor GPhotoSession {
                             UserDefaults.standard.set(mac, forKey: Self.lastKnownMACKey)
                         }
                         markConnected(true)
+                        if link == .wifi { await checkWiFiCameraOnConnect() }
                         status(connectedStatus)
                         return
                     }
@@ -1245,6 +1465,7 @@ actor GPhotoSession {
                 // it only occasionally instead of every second — otherwise it stalls this loop and
                 // delays noticing the network camera come back.
                 if waited % 10 == 0, let usbPort = usbCameraPort(binary), await openShell(port: usbPort) {
+                    noteConnected(port: usbPort)
                     markConnected(true)
                     status(connectedStatus)
                     return
@@ -1254,12 +1475,18 @@ actor GPhotoSession {
                 // camera that never appears is nearly always powered off, on the wrong connection
                 // profile, or on a dead cable, and none of that is visible from in here.
                 if waited == 0 {
-                    status(firewallAdvice ?? "Waiting for camera…")
-                } else if waited == Self.waitingHintDelay {
-                    status(firewallAdvice ?? "Waiting for camera — check it's on and in EOS Utility mode (wired LAN or Wi-Fi)")
+                    status(waitingStatus)
+                } else if waited == Self.waitingHintDelay, wifiDepartureAdvice == nil {
+                    status(firewallAdvice ?? (link == .wifi
+                        ? "Waiting for camera — check it's on and showing Remote control (EOS Utility)"
+                        : "Waiting for camera — check it's on and in EOS Utility mode (wired LAN or Wi-Fi)"))
                 }
+                // A couple of cheap process launches; often enough to say so within seconds of
+                // the Mac moving, without adding to every cycle.
+                if waited % 3 == 0 { checkWiFiDeparture() }
                 if waited % 5 == 0 {
-                    log("waiting for camera to appear (\(waited)s)...")
+                    // Cycles, not seconds: each one includes discovery, which takes a few seconds.
+                    log("waiting for camera to appear (cycle \(waited))...")
                 }
             }
             // `try?` on the sleeps above swallows CancellationError, so a cancelled task would
@@ -1644,6 +1871,11 @@ actor GPhotoSession {
         let downloadedURL = Self.stagingDirectory.appendingPathComponent(downloadedName)
         guard FileManager.default.fileExists(atPath: downloadedURL.path) else { return nil }
         rawOnlyDetector.received(downloadedName)
+        // A JPEG arriving is proof the body is no longer on RAW only.
+        if imageQualityProblem == .rawOnly,
+           ["jpg", "jpeg"].contains((downloadedName as NSString).pathExtension.lowercased()) {
+            setImageQualityProblem(nil)
+        }
         // While a focus bracket is running every frame belongs to that bracket, so they land in the
         // bracket's own subfolder instead of the project root. That includes a frame fired from the
         // body's own shutter mid-bracket — grouping it with the bracket is the right call, since a
@@ -1866,6 +2098,7 @@ actor GPhotoSession {
         disconnectedTicks = 0
         log("live view: starting")
         liveViewTask = Task { [weak self] in
+            await self?.routeViewfinderToComputerIfNeeded()
             while !Task.isCancelled {
                 guard let self else { return }
                 let started = Date()
@@ -1975,6 +2208,40 @@ actor GPhotoSession {
             log("live view: frame failed (\(error.localizedDescription))")
             cleanUpPreviewFiles()
             return false
+        }
+    }
+
+    /// The address the current shell is connected to, and the one a connect attempt is trying.
+    private var connectedIP: String?
+    private var connectingIP: String?
+    /// Once per connection: the body keeps the value until it's told otherwise.
+    private var viewfinderOutputChecked = false
+
+    /// Over Wi-Fi, make sure live view is sent to the computer as well as the rear screen — an
+    /// EOS R5 left on its default refuses every preview with "Camera Not Ready" (see
+    /// `ViewfinderOutput`). Wired LAN and USB are left exactly as they were.
+    private func routeViewfinderToComputerIfNeeded() async {
+        guard !viewfinderOutputChecked, let ip = connectedIP, !ip.hasPrefix("169.254.") else { return }
+        viewfinderOutputChecked = true
+        guard let output = try? await sendCommand("get-config \(ViewfinderOutput.configName)",
+                                                  doneMarkers: ["END", "*** Error", "ERROR"],
+                                                  timeout: 15, quiet: true),
+              let setting = CameraSetting.parse(from: output, path: ViewfinderOutput.configName) else {
+            log("live view: camera reports no \(ViewfinderOutput.configName) setting — leaving it alone")
+            return
+        }
+        guard let choice = ViewfinderOutput.choiceSendingToComputer(current: setting.current,
+                                                                    choices: setting.choices) else {
+            if !ViewfinderOutput.sendsToComputer(setting.current) {
+                log("live view: output is \(setting.current) and none of \(setting.choices) sends to the computer")
+            }
+            return
+        }
+        do {
+            try await setConfigOnce(ViewfinderOutput.configName, choice)
+            log("live view: output \(setting.current) → \(choice) (Wi-Fi needs the computer included)")
+        } catch {
+            log("live view: couldn't set output to \(choice): \(error.localizedDescription)")
         }
     }
 
@@ -4108,6 +4375,14 @@ public final class ChildProcessRegistry: @unchecked Sendable {
             process.terminate()
         }
     }
+}
+
+/// A child's exit status, written from its termination handler and read on the waiting thread.
+private final class ExitStatusBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: Int32 = -1
+    func set(_ value: Int32) { lock.lock(); status = value; lock.unlock() }
+    var value: Int32 { lock.lock(); defer { lock.unlock() }; return status }
 }
 
 /// Thread-safe text accumulator shared between the actor and the background pipe-reading

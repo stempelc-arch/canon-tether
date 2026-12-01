@@ -30,6 +30,26 @@ final class CameraViewModel: ObservableObject {
     @Published private(set) var isLiveViewOn = false
     /// Set while any disk a shot touches is running low. See `refreshDiskSpace`.
     @Published private(set) var diskWarning: DiskSpace.Warning?
+    /// How the camera is (or was last) attached. Kept through a drop, so the waiting banner can
+    /// speak to the right kind of connection.
+    @Published private(set) var cameraLink: CameraLink?
+    /// A camera image-quality setting that stops photos arriving or RAWs being kept.
+    @Published private(set) var imageQualityProblem: ImageQualityProblem?
+    /// Connect-time warnings (card space, card target, Auto power off) for the banner shown while
+    /// connected, minus any the photographer has dismissed. A dismissal lasts until the app quits:
+    /// the 1D X Mark II's wired link resets every couple of minutes, and each reconnect re-raises
+    /// the same warnings.
+    @Published private(set) var cameraNotices: [String] = []
+    private var dismissedNotices: Set<String> = []
+
+    func dismissCameraNotices() {
+        dismissedNotices.formUnion(cameraNotices)
+        cameraNotices = []
+    }
+
+    /// Over Wi-Fi the app only receives and shows photos: no settings poll, no live view, no app
+    /// shutter. The camera is entirely the photographer's.
+    var isReviewOnly: Bool { cameraLink?.isReviewOnly ?? false }
 
     /// False if the gphoto2 CLI isn't installed — the UI shows setup instructions instead of
     /// silently sitting on "waiting for camera".
@@ -110,6 +130,33 @@ final class CameraViewModel: ObservableObject {
                 self.handleNewCapture(url)
             }
         }
+        Task { [weak self] in
+            guard let session = self?.session else { return }
+            for await link in session.linkStream() {
+                guard let self else { return }
+                self.cameraLink = link
+                if link.isReviewOnly {
+                    // Nothing on screen may offer to change a camera this app is only receiving
+                    // from: drop any settings read over an earlier wired connection, and live view.
+                    self.settings = []
+                    if self.isLiveViewOn { self.setLiveView(false) }
+                }
+            }
+        }
+        Task { [weak self] in
+            guard let session = self?.session else { return }
+            for await problem in session.imageQualityStream() {
+                guard let self else { return }
+                self.imageQualityProblem = problem
+            }
+        }
+        Task { [weak self] in
+            guard let session = self?.session else { return }
+            for await notices in session.cameraNoticesStream() {
+                guard let self else { return }
+                self.cameraNotices = notices.filter { !self.dismissedNotices.contains($0) }
+            }
+        }
         // Live connection state, so the UI reflects the frequent wired-LAN drops/reconnects.
         Task { [weak self] in
             guard let session = self?.session else { return }
@@ -177,6 +224,14 @@ final class CameraViewModel: ObservableObject {
 
     private func refreshSettingsIfIdle() async {
         guard isConnected, !isBusy else { return }
+        // Nothing on screen reads the settings (side panel's list and assistant both switched off),
+        // so don't ask the camera for them: every poll holds the body for a moment, and a
+        // review-only setup should leave it entirely to the photographer. The poll picks up again
+        // within one interval of either being switched back on. Jobs that need settings (HDR,
+        // timelapse) read them themselves.
+        guard InspectorLayout.needsCameraSettings else { return }
+        // Wi-Fi is review only: leave the body alone (see `isReviewOnly`).
+        guard !isReviewOnly else { return }
         // While composing, read only the exposure triangle: polling every property at this rate
         // would cost live view frames for values that don't change mid-shot.
         let paths = isLiveViewOn ? GPhotoSession.exposurePaths : nil
@@ -406,6 +461,8 @@ final class CameraViewModel: ObservableObject {
             // can drop in the window between connect() returning and this continuation resuming),
             // showing "connected" against a dead session.
             self.statusText = "Connected"
+            // Asked of the session, not `cameraLink`: the link stream may not have delivered yet.
+            guard await self.session.link?.isReviewOnly != true else { return }
             self.settings = try await self.session.fetchSettings()
         }
     }
@@ -488,6 +545,7 @@ final class CameraViewModel: ObservableObject {
 
     private func setLiveView(_ on: Bool) {
         guard on != isLiveViewOn else { return }
+        if on && isReviewOnly { return }
         isLiveViewOn = on
         if !on { liveViewFeed.clear() }
         // Chained onto the previous toggle rather than spawned independently: two unstructured
@@ -659,7 +717,7 @@ final class CameraViewModel: ObservableObject {
     /// looked at — it wastes frames on an evenly-lit subject and falls short of a window in a dark
     /// room — and the measurement does the job without asking.
     func captureHDR() {
-        guard isConnected, !isBusy else { return }
+        guard isConnected, !isBusy, !isReviewOnly else { return }
         isBusy = true
         statusText = "HDR — measuring the scene…"
         // Indeterminate while bracketing: an automatic bracket does not know how many exposures it
@@ -734,8 +792,9 @@ final class CameraViewModel: ObservableObject {
 
     func capture() {
         // Ignore shutter presses while the link is down — Space has no disabled state to
-        // respect — so we don't leave the busy spinner hung waiting on a reconnect.
-        guard isConnected else { return }
+        // respect — so we don't leave the busy spinner hung waiting on a reconnect. Over Wi-Fi the
+        // shutter is the camera's own; Space must not fire it from here.
+        guard isConnected, !isReviewOnly else { return }
         // Taking the shot ends composing: drop out of live view so the viewer goes back to
         // whatever review mode is set (in Latest, that means the shot just taken appears the
         // moment it lands). Also hands the camera back to the capture, rather than having it

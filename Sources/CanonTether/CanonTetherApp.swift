@@ -20,6 +20,9 @@ struct CanonTetherApp: App {
         // default action silently kills our app (a signal, so `try?` can't catch it). Ignore it
         // process-wide so those writes fail as ordinary EPIPE errors we can recover from instead.
         signal(SIGPIPE, SIG_IGN)
+        // A second copy would compete with the first for the camera's one connection. Hand over
+        // to the copy already running and leave before anything here touches the network.
+        if !SingleInstance.acquire() { exit(0) }
     }
 
     var body: some Scene {

@@ -1678,6 +1678,20 @@ camera:** exposure-mode and exposure-compensation paths (`autoexposuremode`, `ex
 are standard libgphoto2 EOS names but this body's spelling hasn't been seen in the log; a rule whose
 setting the camera doesn't report simply proposes nothing.
 
+## Side panel parts are switchable — review-only mode (2026-11-30)
+
+Preferences → General → Side Panel: **Camera settings**, **Shot Assistant** (the existing
+`assistantEnabled` key) and **Scopes** (`InspectorLayout` keys `showCameraSettings` / `showScopes`,
+all default on). All three off removes the right-hand column entirely — a stripped-down review-only
+window. Hiding is display only: capture, downloads, live view, the client screen and Good Shots Only
+(graded by `ShotAssistant.regrade`, which runs whether or not the assistant card is shown) are
+untouched.
+
+With the settings list *and* the assistant off, nothing reads `CameraViewModel.settings`, so
+`refreshSettingsIfIdle` stops polling the camera (`InspectorLayout.needsCameraSettings`) — the body is
+left entirely to its own dials, and polling resumes within one interval when either comes back on.
+HDR/timelapse read the settings they need themselves, never the polled list.
+
 ## Low disk warning (2026-10-16)
 
 `DiskSpace` (Core, unit-tested) turns free bytes into **shots left**, measured from the project's own
@@ -2292,6 +2306,121 @@ the R5's `capturetarget`/`imageformat` spellings and the event order of a RAW+JP
 - **Preferences → Camera IP address** (`CameraAddress`, key `manualCameraIP`): tried first, falls
   back to discovery if it doesn't answer. It needs no inbound traffic, so it also bypasses the
   firewall problem below.
+
+### What public projects taught about EOS Wi-Fi, before the first R5 test (2026-11-30)
+
+Researched before ever touching a real R5. Sources: gphoto/gphoto2#356 (R5 over PTP/IP, 2026),
+gphoto/libgphoto2#1028 (R5 Mark II), SharpAstro/FC.SDK#17 (R6 Wi-Fi), LuckyNoS7evin/
+canon-eos-wifi-keepalive (M50), reyalpchdk/ptpip-canon-helpers (PowerShot — different protocol).
+
+- **Live view needs `output` = "TFT + PC" over Wi-Fi.** An R5 over PTP/IP defaults the EVF output
+  to the rear screen alone and refuses every preview with 0xA102 "Camera Not Ready"; "PC" alone
+  fails too. `routeViewfinderToComputerIfNeeded` sets it once per connection, Wi-Fi only (not
+  169.254), choosing by name via `ViewfinderOutput` (Core, tested). Expect ~1 fps over Wi-Fi:
+  `GetViewFinderData` measured ~950 ms a frame on an R5.
+- **The pairing key is gphoto2's PTP/IP GUID**, persisted by libgphoto2 in
+  `~/Library/Application Support/gphoto/settings` (`ptp2_ip=guid=…`). A paired body answers any
+  other GUID with InitFail, so **never delete that file** — it would un-pair every network camera.
+- **First pairing usually takes two passes.** The body asks for OK while gphoto2 is mid-handshake;
+  gphoto2 tends to time out first, the pairing completes anyway, the camera shows **Err 11** and
+  refuses further attempts until its connection screen is opened again. The connect loop keeps
+  retrying, so the status line (`wifiPairingGuidance`) tells the photographer exactly that. Shown
+  only for a camera not seen before (MAC, else last address), so reconnects don't repeat it.
+- An R6 answered only half of M-SEARCHes — the repeated searches and the typed-address fallback
+  exist for that.
+- The bundled libgphoto2 2.5.34 carries the R5 Mark II and R6 Mark III device entries; R5 Mark II
+  capture/download fixes were confirmed in a Mar 2026 thread, and are believed to be in it.
+
+The rehearsal's stand-in R5 now refuses previews until `output` includes PC (23 checks).
+
+### CONFIRMED on a real EOS R5: camera access point mode works (2026-11-30)
+
+First real R5 test. Connected via the camera's **own network** (camera access point mode; camera at
+192.168.1.2, Mac at 192.168.1.10), found by its SSDP announcement within a second, paired on the
+**first** attempt with no Err 11, and delivered a body-shutter JPEG in 6.2 s with the RAW kept on
+the card (`--keep-raw`). The R5's `capturetarget` and `imageformat` spellings parsed as expected.
+It was a deliberately short test — **one** shot reached the Mac — so the 6.2 s is a single sample,
+not a measured transfer time.
+
+- **Over Wi-Fi the app is for image review only, not tethered capture** (photographer, 2026-12-01).
+  Shots are taken on the body and flow to the Mac to be looked at; no cloud upload, and no
+  live view / app shutter / settings control is needed on that path. Don't spend effort on Wi-Fi
+  live view, Drive-over-Wi-Fi or Wi-Fi capture speed.
+- **Camera access point mode is the only Wi-Fi path, by design.** Venue Wi-Fi is out: the
+  photographer has no control over its security (Err 64 on "SM Guest", WPA2, 5 GHz ch 149, and
+  guest networks typically isolate clients from each other anyway). Don't build or suggest
+  router-mode features. Consequence: the Mac's Wi-Fi has no internet while tethered, so internet
+  (Drive) has to come from a second interface — Ethernet or a USB-tethered phone — ranked *above*
+  Wi-Fi in the service order, the same footgun as the USB-Ethernet note at the top of this file.
+- **The session dropped ~40 s after the last shot and the Mac ended up on "SM Guest".** First
+  written up as "macOS leaves the camera's network on its own" — probably **wrong**. The camera's
+  network (`EOSR5_922F58-784_Canon0A`) is *first* in the Mac's preferred list, so macOS would not
+  leave it by choice; and the poll failed (13:32:11) *before* the Mac turned up on SM Guest
+  (13:32:19). The likelier story is the camera powering down (R5 Auto power off defaults to 1 min)
+  taking its access point with it, and macOS falling back. Unconfirmed — the app now logs
+  `autopoweroff` on every Wi-Fi connect, which will settle it.
+- Drive uploads fail with "no such host" while on the camera AP; the persisted queue retries later.
+- Live view over Wi-Fi (the `output` fix above) not yet exercised on the real body.
+
+### Wi-Fi connections run in review-only mode, automatically (2026-12-01)
+
+`CameraLink` (Core) classifies the port a session opened on: `usb:` → USB, `ptpip:169.254.*` → the
+wired cable, any other `ptpip:` → Wi-Fi. Wi-Fi is **review only** (`CameraViewModel.isReviewOnly`):
+the settings poll and the connect-time settings read are skipped, live view is stopped and refused,
+Space doesn't fire the shutter, HDR refuses, and the toolbar's camera group (Live View, Focus Stack,
+HDR, Timelapse) disappears. The inspector shows "Review only" where the settings list was. Nothing
+is a preference: the connection decides. Wired and USB are untouched.
+
+**The Mac leaving the camera's network is named, not hidden.** On a Wi-Fi connect the session
+records the interface (`route -n get <camera>`) and the network (`networksetup
+-getairportnetwork <if>`, which works unprivileged on macOS 12). While waiting after a drop it
+checks every third cycle, and `WiFiDeparture.advice` replaces "Waiting for camera" with "The Mac
+switched its Wi-Fi to “SM Guest” — choose “<camera network>” in the Wi-Fi menu…". Unknown ⇒ no
+claim. The reconnect banner's hint and icon follow the last link, and "Manual Setup…" (a cable
+tool) is hidden for Wi-Fi.
+
+**RAW only / JPEG only is a banner** (`ImageQualityProblem`, `imageQualityStream`), not just a
+status line — with RAW only and JPEG-only transfer *nothing* arrives, so there is never a next
+event to look at. Raised at connect or by an overdue RAW; cleared by a JPEG arriving (RAW only), a
+RAW kept on the card (JPEG only), a RAW+JPEG reading, or JPEG-only transfer being switched off.
+
+### Shoot-day hardening without a camera (2026-12-01)
+
+No further R5 test was possible before the shoot, so these were built against evidence from the
+one test plus this Mac:
+
+- **The camera's network is remembered across launches** (`cameraWiFiNetwork`/`cameraWiFiInterface`
+  defaults) and **scanned for** with `airport -s` while waiting (≈4 s, at most every 30 s; the tool
+  exists on macOS 12 and shows SSIDs unprivileged). `WiFiDeparture.advice` then says which case it
+  is: camera network in range but the Mac is elsewhere → "choose it in the Wi-Fi menu"; camera
+  network gone → "the camera may be asleep or off". Before any Wi-Fi session this launch, only the
+  in-range case is reported — a missing R5 network on a wired 1D X day is not news.
+- **Automatic rejoin is not possible:** `networksetup -setairportnetwork en1 "<saved SSID>"`
+  without a password fails with -3924 after blocking ~36 s (tested against SM Guest). Reading the
+  password needs keychain authorisation. So the app tells; the photographer clicks.
+- **Auto power off** (`autopoweroff`, present in the bundled ptp2 camlib) is read on every Wi-Fi
+  connect and warned about unless it reads 0/"Disable". Its numeric meaning varies by body, so
+  nothing else is trusted. The whole config tree is also logged once (`logConfigList`) — the R5's
+  paths have never been seen.
+- **Connected-time warnings were never visible.** `statusText` is only drawn inside the
+  *reconnect* banner, so "no card space", "can't save to card" etc. were logged and never shown.
+  They now go to `CameraNoticeBanner` (dismissable; dismissal lasts the launch, since the wired
+  1D X re-raises them every reconnect). Image-quality problems keep their own banner and are
+  excluded (`warn(_:banner: false)`).
+- **Single instance** (`SingleInstance`, a `flock` on Application Support/CanonTether/
+  instance.lock, taken in `CanonTetherApp.init`): the log showed two copies running side by side
+  for days, each with its own discovery loop. A second launch activates the first and exits.
+
+### `Process.waitUntilExit()` can hang forever — never call it on the session actor (2026-12-01)
+
+Caught by the rehearsal, not by design review: `runOneShot` sat in `waitUntilExit()` spinning a
+run loop at 100% CPU for 5+ minutes on an `arp`/`ifconfig` child that had **already exited and been
+reaped** (no child process left; Foundation never cleared `isRunning`). Since it runs on the
+session actor, discovery and reconnect froze completely with nothing logged — the shape of the
+earlier unexplained "reconnect loop ran 19.5 hours" episode, though that one can't be confirmed
+after the fact. `runOneShot` now learns exit from `terminationHandler` + a semaphore with a
+deadline (timeout + 6 s), and bounds the pipe readers too. A sampled stack (`sample <pid>`) is what
+found it: when the app goes quiet, sample it before theorising.
 
 ### The firewall can silently stop Wi-Fi discovery (2026-11-30)
 
