@@ -90,6 +90,28 @@ Task {
     check(!statuses.value.contains { $0.contains("RAW only") || $0.contains("JPEG only") }, "no false image-quality warning on RAW+JPEG")
     check(quality.value == nil, "no image-quality banner on RAW+JPEG")
 
+    print("3b. Link drops, three shots are taken, link returns → the missed shots are fetched")
+    let beforeDrop = captures.value.count
+    let progress = Box<[CatchUpProgress?]>([])
+    Task { for await p in session.catchUpStream() { progress.mutate { $0.append(p) } } }
+    write("drop", "")
+    let caught = await waitFor(60) { captures.value.count >= beforeDrop + 3 }
+    check(text("commands.log").contains("DROPPED"), "the link dropped")
+    check(caught, "three missed shots arrived after reconnecting (\(captures.value.count - beforeDrop))")
+    let fetched = text("commands.log").split(separator: "\n").filter { $0.hasPrefix("FETCHED") }.map { String($0.dropFirst(8)) }
+    check(fetched == ["IMG_0003.JPG", "IMG_0004.JPG", "IMG_0005.JPG"], "fetched exactly the missed JPEGs, in order (\(fetched))")
+    check(!text("commands.log").contains("FETCHED IMG_0001") && !text("commands.log").contains("FETCHED IMG_0002"),
+          "nothing already received was fetched again")
+    check(projectFiles().filter { $0.hasSuffix(".CR3") }.isEmpty, "no RAW fetched in JPEG-only transfer")
+    check(progress.value.contains { $0 == CatchUpProgress(done: 3, total: 3, finished: true) }, "catch-up reported done 3 of 3")
+    // A second drop with nothing shot meanwhile fetches nothing.
+    write("offline_shots", "0")
+    write("drop", "")
+    _ = await waitFor(60) { text("commands.log").components(separatedBy: "DROPPED").count > 2
+                            && appLog().components(separatedBy: "catch-up: mark").count > 2 }
+    check(text("commands.log").components(separatedBy: "FETCHED").count == 4, "a drop with nothing missed fetches nothing")
+    check(text("commands.log").components(separatedBy: "CMD ls /").count > 1, "the card was listed")
+
     print("4. Body set to RAW only → warning")
     write("quality", "RAW")
     write("shoot", "")
@@ -101,10 +123,11 @@ Task {
     write("quality", "RAW + Large Fine JPEG")
     defaults.set(false, forKey: CameraTransferSetting.jpegOnlyKey)
     let before = captures.value.count
+    let summariesBefore = text("commands.log").components(separatedBy: "CMD summary").count
     await session.refreshCaptureTarget()
     let relaunched = await waitFor(40) { text("commands.log").components(separatedBy: "LAUNCH --keep --port").count > 1 }
     check(relaunched, "gphoto2 relaunched without --keep-raw")
-    _ = await waitFor(20) { text("commands.log").components(separatedBy: "CMD summary").count > 2 }
+    _ = await waitFor(20) { text("commands.log").components(separatedBy: "CMD summary").count > summariesBefore }
     try? await session.capture()
     _ = await waitFor(8) { captures.value.count >= before + 2 }
     let newExts = Set(captures.value.dropFirst(before).map { $0.pathExtension })

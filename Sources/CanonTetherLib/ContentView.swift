@@ -358,6 +358,14 @@ public struct ContentView: View {
                           feed: viewModel.liveViewFeed,
                           isLiveViewOn: viewModel.isLiveViewOn)
                 .overlay(alignment: .top) { mainViewerControl }
+                // Bottom corner: the top centre holds the Latest/Hold picker, and on a narrow canvas a
+                // top-corner pill would run into it.
+                .overlay(alignment: .bottomTrailing) {
+                    ConnectionPill(isConnected: viewModel.isConnected, link: viewModel.cameraLink,
+                                   disconnectedSince: viewModel.disconnectedSince,
+                                   lastShot: viewModel.lastShotArrivedAt,
+                                   catchUp: viewModel.catchUp, catchUpFinishedAt: viewModel.catchUpFinishedAt)
+                }
 
             if let operation = viewModel.operation {
                 OperationBar(operation: operation) { viewModel.cancelOperation() }
@@ -1029,6 +1037,81 @@ private struct MetaBar: View {
 /// Shown whenever the camera link is down. The 1DX II resets its wired-LAN connection every couple
 /// of minutes and drops off the network, so this makes the state obvious and tells the operator the
 /// one action that brings it back — re-entering pairing mode — while the app auto-reconnects.
+/// Whether the camera is connected, readable from across the room: green and when the last photo
+/// arrived, or red and how long it has been gone. Also reports fetching the shots taken while it
+/// was gone. Hidden until the first connection, when the waiting banner already says everything.
+private struct ConnectionPill: View {
+    let isConnected: Bool
+    let link: CameraLink?
+    let disconnectedSince: Date?
+    let lastShot: Date?
+    let catchUp: CatchUpProgress?
+    let catchUpFinishedAt: Date?
+
+    /// How long a finished catch-up's result stays up.
+    private static let resultLifetime: TimeInterval = 120
+
+    private var linkName: String {
+        switch link {
+        case .wifi: return "Wi-Fi"
+        case .usb: return "USB"
+        case .wiredLAN: return "Ethernet"
+        case nil: return ""
+        }
+    }
+
+    var body: some View {
+        if isConnected || disconnectedSince != nil {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                content(now: context.date)
+            }
+            .padding(10)
+        }
+    }
+
+    private func content(now: Date) -> some View {
+        let lines = text(now: now)
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(isConnected ? Color.green : Color.red)
+                .frame(width: 12, height: 12)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(lines.title)
+                    .font(.headline)
+                Text(lines.detail)
+                    .font(.callout)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(isConnected ? Color.clear : Color.red.opacity(0.7), lineWidth: 2))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func text(now: Date) -> (title: String, detail: String) {
+        guard isConnected else {
+            let gone = disconnectedSince.map { now.timeIntervalSince($0) } ?? 0
+            return ("Camera disconnected", "for \(ElapsedText.clock(gone))")
+        }
+        let title = linkName.isEmpty ? "Camera connected" : "Camera connected · \(linkName)"
+        if let catchUp, !catchUp.finished {
+            return (title, "Fetching missed shots — \(catchUp.done) of \(catchUp.total)")
+        }
+        if let catchUp, catchUp.finished, catchUp.total > 0, let at = catchUpFinishedAt,
+           now.timeIntervalSince(at) < Self.resultLifetime {
+            let fetched = catchUp.done == catchUp.total
+                ? "Fetched \(catchUp.total) shot\(catchUp.total == 1 ? "" : "s") taken while disconnected"
+                : "Fetched \(catchUp.done) of \(catchUp.total) missed shots"
+            return (title, fetched)
+        }
+        guard let lastShot else { return (title, "No photos yet") }
+        return (title, "Last photo \(ElapsedText.ago(now.timeIntervalSince(lastShot)))")
+    }
+}
+
 private struct ReconnectBanner: View {
     let status: String
     /// How the camera was attached when it went. Wi-Fi gets Wi-Fi advice and no cable setup.

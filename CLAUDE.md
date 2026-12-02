@@ -2449,3 +2449,51 @@ normal use: `CANONTETHER_GPHOTO2`, `CANONTETHER_STAGING`, `CANONTETHER_LOG`; own
 `--no-build` reuses the last binary — **a rebuild re-triggers the firewall prompt and step 1 waits
 for it**, which is the failure above, not a regression. It proves the app; it cannot prove the real
 R5 matches the stand-in.
+
+### Shots taken while disconnected are fetched on reconnect (2026-12-01)
+
+The app only hears about a frame when the camera reports it as it is taken, so anything shot while
+the link is down stayed on the card forever. `CardCatchUp` (Core, `CardCatchUpTests`) keeps a
+**high-water mark**: the newest card file seen (Canon numbers sequentially, `DB4A0743`, rolling into
+the next `1xxCANON` folder after 9999), plus the card names already received. On every connect, the
+first tether tick (`catchUpMissedShots`) lists the card **from the mark on** with the shell's
+`ls`, and `get`s each missed file into staging, through the ordinary `importDownloaded`. JPEGs only
+when the shell runs `--keep-raw`, so RAWs stay on the card as intended.
+
+- Only when the capture target is the card (`capturesToCard`): RAM captures (`capt0000.jpg`) don't
+  exist anywhere afterwards, and never move the mark.
+- Never the whole card. The mark expires after 12 h (`markLifetime`), so the next day's first
+  connect doesn't pull yesterday's shoot onto the review screen. At most 500 per catch-up.
+- The folder of a downloaded JPEG isn't printed by `wait-event-and-download` (actions.c). It's
+  learnt from the kept RAW's `FILEADDED name folder` line and carried forward, and when no folder
+  is known the store root is listed instead.
+- `>=` the mark, not `>`: a drop between a RAW's report and its JPEG's leaves the JPEG at the mark's
+  own number. The received set is what stops re-fetching.
+- Three failed catch-ups in a row stop it until the camera reports a new shot. A listing that
+  timed out every time would otherwise tear down the link on every reconnect.
+- The mark persists (`cardCatchUp` default), so a relaunch mid-shoot still catches up.
+
+`ls` output format (shell.c `shell_ls`): names padded to 20 columns, four per line, folders with a
+trailing `/`; the echoed command and the prompt are filtered out by `parseListing`.
+
+### Connection pill and disconnect alarm (2026-12-01)
+
+A pill in the viewer's bottom-right corner is shown from the first connection on: green "Camera
+connected · Wi-Fi" with "Last photo 3 min ago", or red "Camera disconnected for 1:24", and the
+catch-up's progress. Bottom, not top: the top centre holds the Latest/Hold picker, and on a narrow
+canvas a top-corner pill collides with it. A Wi-Fi drop lasting 20 s
+(`disconnectAlertDelay`) plays a sound and bounces the Dock icon. **Wi-Fi only**, because there the
+photographer is away from the Mac shooting on the body. The wired 1D X link resets routinely and
+recovers by itself with the photographer at the Mac.
+
+### Test-suite audit (2026-12-01)
+
+No empty test files (the earlier `FocusDepthMapTests` incident); the only assertion-free test is
+`testNonFinitePixelsDoNotCrash`, which is deliberate. `swift build --build-tests` **does** work
+locally, since only *running* XCTest segfaults, so use it to confirm the suite still compiles before
+pushing. CI only runs on push or PR, and its last run was 2026-10-16, so nothing committed after that
+has been through it until the branch is pushed.
+
+The rehearsal now has a stand-in card (`ls`/`get`, and a `drop` trigger that takes shots
+"offline" and exits), checking that exactly the missed JPEGs are fetched, in order, and that nothing
+is fetched twice.

@@ -38,7 +38,26 @@ def files_for_shot():
     base = next_name(); out = []
     if "raw" in q: out.append(base + ".CR3")
     if "+" in q or "raw" not in q: out.append(base + ".JPG")
+    # With the card as capture target everything shot is on the card, whether or not the Mac hears
+    # about it. Straight to RAM, nothing is.
+    if config["/main/settings/capturetarget"][0] == "Memory card":
+        with open(os.path.join(STATE, "card"), "a") as f:
+            for n in out: f.write(n + "\n")
     return out
+def card():
+    return [n for n in st("card").split("\n") if n]
+def ls_output(path):
+    # gphoto2 shell `ls`: 20-wide columns, four to a line, folders with a trailing slash.
+    path = path.rstrip("/") or "/"
+    if path == "/": entries = ["store_00020001/"]
+    elif path == "/store_00020001/DCIM": entries = ["100EOSR5/"]
+    elif path == FOLDER: entries = card()
+    elif path in ("/store_00020001",): entries = ["DCIM/"]
+    else: return "*** Error (-108: 'Directory not found') ***"
+    rows = []
+    for i in range(0, len(entries), 4):
+        rows.append("".join("%-20s" % e for e in entries[i:i+4]))
+    return "\n".join(rows)
 FOLDER = "/store_00020001/DCIM/100EOSR5"
 def capture_output(names):
     lines = []
@@ -94,6 +113,20 @@ for raw in sys.stdin:
     elif cmd == "capture-image-and-download":
         time.sleep(0.4)
         for l in capture_output(files_for_shot()): print(l)
+    elif cmd == "ls":
+        print(ls_output(arg.strip() or "/"))
+    elif cmd == "get":
+        folder, _, name = arg.strip().rpartition("/")
+        if folder != FOLDER or name not in card():
+            print("*** Error (-108: 'File not found') ***")
+        else:
+            write_file(name); log("FETCHED " + name); print("Saving file as " + name)
+    elif cmd in ("wait-event-and-download", "wait-event") and os.path.exists(os.path.join(STATE, "drop")):
+        # The link goes down; shots taken meanwhile land on the card and are never reported.
+        os.remove(os.path.join(STATE, "drop"))
+        for _ in range(int(st("offline_shots", "3"))): log("OFFLINE " + " ".join(files_for_shot()))
+        log("DROPPED")
+        sys.exit(0)
     elif cmd in ("wait-event-and-download", "wait-event"):
         trigger = os.path.join(STATE, "shoot")
         if os.path.exists(trigger):

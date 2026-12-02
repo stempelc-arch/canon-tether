@@ -467,7 +467,7 @@ actor GPhotoSession {
     private func markConnected(_ connected: Bool) {
         guard connected != isConnected else { return }
         isConnected = connected
-        if connected { hasEverConnected = true }
+        if connected { hasEverConnected = true; catchUpPending = catchUp.mark != nil && catchUpFailures < 3 }
         connectedContinuation?.yield(connected)
     }
 
@@ -1086,6 +1086,7 @@ actor GPhotoSession {
         connectWarnings.removeAll()
         cameraNotices.removeAll()
         cameraNoticesContinuation?.yield(cameraNotices)
+        capturesToCard = false
         // JPEG-only transfer *requires* the card: with the target on RAM a RAW that isn't
         // downloaded is simply dropped, so "keep RAW on the camera" would mean "lose every RAW".
         let jpegOnly = CameraTransferSetting.jpegOnly
@@ -1127,6 +1128,7 @@ actor GPhotoSession {
                 return
             }
         }
+        capturesToCard = wantCard
         if wantCard { await warnIfNoCard() }
         if jpegOnly { await checkQualityForJPEGOnly() } else { setImageQualityProblem(nil) }
     }
@@ -1253,6 +1255,128 @@ actor GPhotoSession {
             status("The camera is saving RAW only, so nothing is coming to the Mac — set image quality to RAW+JPEG")
         }
         return kept
+    }
+
+    // MARK: Shots taken while disconnected
+
+    /// Whether this session's shots are written to the card (and so can be fetched afterwards).
+    /// Straight-to-RAM captures exist only in the download, so there is nothing to catch up on.
+    private var capturesToCard = false
+    /// Set on every connect; the next tether tick looks for missed shots before listening.
+    private var catchUpPending = false
+    private var catchUpFailures = 0
+    private var catchUp: CardCatchUpState = GPhotoSession.loadCatchUp()
+    private static let catchUpKey = "cardCatchUp"
+
+    private static func loadCatchUp() -> CardCatchUpState {
+        guard let data = UserDefaults.standard.data(forKey: catchUpKey),
+              let state = try? JSONDecoder().decode(CardCatchUpState.self, from: data) else { return CardCatchUpState() }
+        return state
+    }
+
+    private func saveCatchUp() {
+        if let data = try? JSONEncoder().encode(catchUp) { UserDefaults.standard.set(data, forKey: Self.catchUpKey) }
+    }
+
+    /// Progress of a catch-up (nil when none is running), for the connection pill.
+    private var catchUpContinuation: AsyncStream<CatchUpProgress?>.Continuation?
+
+    nonisolated func catchUpStream() -> AsyncStream<CatchUpProgress?> {
+        AsyncStream { continuation in
+            Task { await self.setCatchUpContinuation(continuation) }
+        }
+    }
+
+    private func setCatchUpContinuation(_ continuation: AsyncStream<CatchUpProgress?>.Continuation) {
+        catchUpContinuation = continuation
+    }
+
+    /// Advances the high-water mark from the card paths an event printed: kept RAWs carry their
+    /// folder, which is how a downloaded JPEG's folder becomes known.
+    private func noteCardFiles(in output: String) {
+        guard capturesToCard else { return }
+        let files = CardCatchUp.cardFiles(in: output)
+        guard !files.isEmpty else { return }
+        let saved = Set(CaptureOutput.savedFilenames(in: output).map { ($0 as NSString).lastPathComponent.uppercased() })
+        for file in files {
+            catchUp.note(file, wasReceived: saved.contains(file.name.uppercased()))
+        }
+        catchUpFailures = 0
+        saveCatchUp()
+    }
+
+    /// Lists the card from the high-water mark on and downloads every shot that never arrived.
+    ///
+    /// Runs on reconnect, before the tether watch listens again, so missed shots land in camera
+    /// order ahead of anything new. Holds the command lock per command, not for the whole batch,
+    /// so a body-shutter frame fired meanwhile is only queued behind one download.
+    private func catchUpMissedShots() async {
+        guard capturesToCard else { return }
+        guard catchUp.isFresh(), let mark = catchUp.mark else {
+            if catchUp.mark != nil { log("catch-up: last card file seen is from an earlier shoot — not looking") }
+            return
+        }
+        let jpegOnly = shellKeepsRaw
+        do {
+            var stores: [String]
+            if let folder = mark.folder, let store = CardCatchUp.store(of: folder) {
+                stores = [store]
+            } else {
+                stores = try await listCard("/").folders.filter { $0.hasPrefix("store_") }.map { "/" + $0 }
+            }
+            var listing: [(folder: String, files: [String])] = []
+            for store in stores {
+                let dcim = store + "/DCIM"
+                let folders = CardCatchUp.foldersToSearch(try await listCard(dcim).folders, mark: mark)
+                for folder in folders {
+                    let path = dcim + "/" + folder
+                    listing.append((path, try await listCard(path).files))
+                }
+            }
+            let missed = CardCatchUp.missed(in: listing, after: mark, received: Set(catchUp.received), jpegOnly: jpegOnly)
+            log("catch-up: mark \(mark.path ?? mark.name), searched \(listing.map(\.folder)), \(missed.count) missed")
+            guard !missed.isEmpty else { return }
+            status("Fetching \(missed.count) shot\(missed.count == 1 ? "" : "s") taken while disconnected…")
+            var fetched = 0
+            for (index, file) in missed.enumerated() {
+                catchUpContinuation?.yield(CatchUpProgress(done: index, total: missed.count, finished: false))
+                guard let path = file.path else { continue }
+                // gphoto2 would ask before overwriting a stale copy in staging; nothing there is
+                // worth keeping, so clear it rather than answer the prompt.
+                try? FileManager.default.removeItem(at: Self.stagingDirectory.appendingPathComponent(file.name))
+                let output = try await sendCommand("get \(path)", doneMarkers: ["gphoto2:", "*** Error"], timeout: 90)
+                let saved = CaptureOutput.savedFilenames(in: output)
+                if saved.isEmpty {
+                    log("catch-up: couldn't fetch \(path): \(output.suffix(200))")
+                    continue
+                }
+                for name in saved where importDownloaded(name) != nil { fetched += 1 }
+                catchUp.note(file, wasReceived: true)
+                saveCatchUp()
+            }
+            catchUpFailures = 0
+            log("catch-up: fetched \(fetched) of \(missed.count)")
+            catchUpContinuation?.yield(CatchUpProgress(done: fetched, total: missed.count, finished: true))
+            status(connectedStatus)
+        } catch {
+            // The link dropped again mid-catch-up: the next connect tries again from where it got to.
+            // Bounded: a listing that times out every time would otherwise tear the link down on
+            // every reconnect, forever, and stop new shots arriving too.
+            catchUpFailures += 1
+            log("catch-up: stopped (\(error.localizedDescription)) — attempt \(catchUpFailures)")
+            if catchUpFailures >= 3 {
+                log("catch-up: giving up after \(catchUpFailures) attempts until the camera reports a new shot")
+            }
+            catchUpContinuation?.yield(nil)
+            return
+        }
+    }
+
+    private func listCard(_ path: String) async throws -> (folders: [String], files: [String]) {
+        let command = "ls \(path)"
+        let output = try await sendCommand(command, doneMarkers: ["gphoto2:", "*** Error"], timeout: 60, quiet: true)
+        if output.contains("*** Error") { log("catch-up: \(command) failed: \(output.suffix(200))") }
+        return CardCatchUp.parseListing(output, command: command)
     }
 
     private func closeShell() {
@@ -1724,6 +1848,10 @@ actor GPhotoSession {
             try? await ensureConnected()
             return
         }
+        if catchUpPending {
+            catchUpPending = false
+            await catchUpMissedShots()
+        }
         let start = Date()
         do {
             let output = try await sendCommand(
@@ -1733,6 +1861,7 @@ actor GPhotoSession {
                 quiet: true
             )
             let files = CaptureOutput.savedFilenames(in: output)
+            noteCardFiles(in: output)
             let keptOnCard = noteFilesLeftOnCamera(in: output)
             if !keptOnCard.isEmpty { lastFrameAt = Date() }
             // Frames arriving means the photographer is shooting, so stay in the short, responsive
@@ -1871,6 +2000,10 @@ actor GPhotoSession {
         let downloadedURL = Self.stagingDirectory.appendingPathComponent(downloadedName)
         guard FileManager.default.fileExists(atPath: downloadedURL.path) else { return nil }
         rawOnlyDetector.received(downloadedName)
+        if capturesToCard {
+            catchUp.note(CardFile(folder: nil, name: downloadedName), wasReceived: true)
+            saveCatchUp()
+        }
         // A JPEG arriving is proof the body is no longer on RAW only.
         if imageQualityProblem == .rawOnly,
            ["jpg", "jpeg"].contains((downloadedName as NSString).pathExtension.lowercased()) {

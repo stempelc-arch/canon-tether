@@ -163,3 +163,24 @@ public enum AutoPowerOff {
 
     public static let advice = "The camera's Auto power off is on, so it may switch itself off — and its Wi-Fi with it — when left alone. On the camera: Set-up menu → Power saving → Auto power off → Disable"
 }
+
+/// Wording for the connection pill's times, kept here so it can be tested.
+public enum ElapsedText {
+    /// "just now", "40 s ago", "3 min ago", "1 h 5 min ago".
+    public static func ago(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds))
+        if s < 10 { return "just now" }
+        if s < 60 { return "\(s) s ago" }
+        let minutes = s / 60
+        if minutes < 60 { return "\(minutes) min ago" }
+        let rest = minutes % 60
+        return rest == 0 ? "\(minutes / 60) h ago" : "\(minutes / 60) h \(rest) min ago"
+    }
+
+    /// A running clock: "0:07", "12:30", "1:02:05".
+    public static func clock(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds))
+        let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
+    }
+}

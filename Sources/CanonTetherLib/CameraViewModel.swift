@@ -33,6 +33,20 @@ final class CameraViewModel: ObservableObject {
     /// How the camera is (or was last) attached. Kept through a drop, so the waiting banner can
     /// speak to the right kind of connection.
     @Published private(set) var cameraLink: CameraLink?
+    /// When the newest shot reached the Mac this launch, for "Last shot 2 min ago".
+    @Published private(set) var lastShotArrivedAt: Date?
+    /// When a connection that had been up this launch went down; nil while connected or before the
+    /// first connection. Drives the "Disconnected 1:24" pill.
+    @Published private(set) var disconnectedSince: Date?
+    /// Fetching the shots taken while disconnected, or just finished doing so.
+    @Published private(set) var catchUp: CatchUpProgress?
+    /// When the last catch-up finished, so its result is shown for a while and then goes away.
+    @Published private(set) var catchUpFinishedAt: Date?
+    private var hasConnectedThisLaunch = false
+    private var disconnectAlert: Task<Void, Never>?
+    /// How long a drop lasts before the alert sounds. Long enough that a quick reconnect passes
+    /// unannounced, short enough that a photographer across the room hears it before the next shot.
+    static let disconnectAlertDelay: TimeInterval = 20
     /// A camera image-quality setting that stops photos arriving or RAWs being kept.
     @Published private(set) var imageQualityProblem: ImageQualityProblem?
     /// Connect-time warnings (card space, card target, Auto power off) for the banner shown while
@@ -145,6 +159,14 @@ final class CameraViewModel: ObservableObject {
         }
         Task { [weak self] in
             guard let session = self?.session else { return }
+            for await progress in session.catchUpStream() {
+                guard let self else { return }
+                self.catchUp = progress
+                if progress?.finished == true { self.catchUpFinishedAt = Date() }
+            }
+        }
+        Task { [weak self] in
+            guard let session = self?.session else { return }
             for await problem in session.imageQualityStream() {
                 guard let self else { return }
                 self.imageQualityProblem = problem
@@ -163,6 +185,7 @@ final class CameraViewModel: ObservableObject {
             for await connected in session.connectionStream() {
                 guard let self else { return }
                 self.isConnected = connected
+                self.connectionChanged(connected)
             }
         }
         // Live view frames arrive as JPEG data and are decoded off the main actor — decoding every
@@ -281,6 +304,32 @@ final class CameraViewModel: ObservableObject {
     /// before the change discards its now-stale snapshot instead of publishing it.
     private var settingsGeneration: UInt64 = 0
 
+    /// Tracks how long the camera has been gone, and raises the alarm once a drop outlasts
+    /// `disconnectAlertDelay`.
+    ///
+    /// The alarm (a sound and a bouncing Dock icon) is for Wi-Fi only. There the photographer is
+    /// shooting on the body away from the Mac, and a silent banner is seen too late, after shots have
+    /// been missed. The wired 1D X link resets routinely and comes back by itself, and the
+    /// photographer is at the Mac, so the banner is enough there.
+    private func connectionChanged(_ connected: Bool) {
+        disconnectAlert?.cancel()
+        disconnectAlert = nil
+        if connected {
+            hasConnectedThisLaunch = true
+            disconnectedSince = nil
+            return
+        }
+        guard hasConnectedThisLaunch else { return }
+        if disconnectedSince == nil { disconnectedSince = Date() }
+        guard cameraLink == .wifi else { return }
+        disconnectAlert = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.disconnectAlertDelay * 1_000_000_000))
+            guard !Task.isCancelled, let self, !self.isConnected else { return }
+            NSSound(named: "Sosumi")?.play()
+            NSApp.requestUserAttention(.criticalRequest)
+        }
+    }
+
     private func handleNewCapture(_ url: URL) {
         // A frame downloaded just before a project switch can arrive after the gallery was
         // repointed — dropping it keeps an old project's photo (and the client monitor) from
@@ -289,6 +338,7 @@ final class CameraViewModel: ObservableObject {
         captures.append(url)
         lastCaptureURL = url
         captureCount += 1
+        lastShotArrivedAt = Date()
         statusText = "Captured \(url.lastPathComponent)"
         refreshDiskSpace()
     }
