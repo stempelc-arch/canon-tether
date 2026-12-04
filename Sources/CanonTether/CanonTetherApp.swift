@@ -8,6 +8,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         ChildProcessRegistry.shared.terminateAll()
     }
+
+    /// Closing the main window quits. Leaving the app running windowless was a trap: the camera
+    /// session belongs to the window's view model and kept running after the window closed, and a
+    /// click on the Dock icon then built a *second* window with a second session. On the Dec 3 2026
+    /// shoot two discovery loops ran for two hours, the spare one opening a PTP/IP connection to the
+    /// camera every 100 s, being refused, and reporting "Reconnecting" over a link that was working.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
 @main
@@ -33,6 +40,8 @@ struct CanonTetherApp: App {
         // title's width was what pushed Preferences into the overflow chevron.
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
+            // One window, one camera session: no File → New Window (see the app delegate).
+            CommandGroup(replacing: .newItem) {}
             // The standard place for Preferences on a Mac (app menu, ⌘,) — always reachable,
             // whatever the toolbar has room for.
             CommandGroup(replacing: .appSettings) {

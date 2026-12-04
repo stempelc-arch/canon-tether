@@ -2497,3 +2497,22 @@ has been through it until the branch is pushed.
 The rehearsal now has a stand-in card (`ls`/`get`, and a `drop` trigger that takes shots
 "offline" and exits), checking that exactly the missed JPEGs are fetched, in order, and that nothing
 is fetched twice.
+
+### First real Wi-Fi shoot: the app was causing the drops (2026-12-04)
+
+Dec 3 shoot, R5 on its own access point, 512 JPEGs: **31 drops of ~1 min each**. In 26 of the 27
+drops where the camera sent an SSDP byebye, it came **within 0.25 s of the app closing the gphoto2
+shell**, after which the R5 restarted its access point and the Mac fell off its Wi-Fi. The trigger
+was the tether poll's flat **8 s timeout**. `wait-event-and-download` downloads the new frame inside
+the command, and over the camera AP a JPEG took 3.5 s median, 12.6 s p90 and 76 s worst. 12 of the
+31 "timeouts" even had the shell prompt in the buffer: the reply landed between the last check and
+the deadline. Fixes: the poll timeout is 45 s on Wi-Fi (`tetherPollTimeout`, wired stays 8), and
+`sendCommandLocked` re-checks the done-markers on the final snapshot before tearing anything down.
+Auto power off was not the cause; it was set to 0 after the first drop and the drops continued.
+
+**Two sessions from one app.** `ContentView` owns the `CameraViewModel` (and so the
+`GPhotoSession`) in a `WindowGroup`. A second window, from ⌘N or from clicking the Dock after the
+window was closed while the old session kept running, made a second session. That session tried a
+PTP/IP connect every 100 s for two hours ("Connection reset by peer") and showed "Reconnecting"
+over a working link. `SingleInstance` only stops a second *process*. Fixed by removing File → New
+Window and quitting when the last window closes.

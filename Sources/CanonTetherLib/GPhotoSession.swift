@@ -1716,6 +1716,13 @@ actor GPhotoSession {
         // from its own menu mid-session) — force a fresh connect on the next attempt rather than
         // silently reusing a session that will just keep timing out.
         let finalSnapshot = buffer.snapshot()
+        // The reply can land between the last check and the deadline. Seen on Dec 3 2026: 12 of 31
+        // "timeouts" had the shell's prompt sitting in the buffer, so the command had finished and
+        // tearing the session down for it was pure loss.
+        if doneMarkers.contains(where: { finalSnapshot.contains($0) }) {
+            buffer.clear()
+            return finalSnapshot
+        }
         closeShell()
         throw GPhotoError.commandFailed("Timed out waiting for camera response. Received so far: \(finalSnapshot.debugDescription)")
     }
@@ -1839,6 +1846,20 @@ actor GPhotoSession {
     func beginExclusiveSession() { tetherPauseDepth += 1 }
     func endExclusiveSession() { tetherPauseDepth = max(0, tetherPauseDepth - 1) }
 
+    /// How long a tether poll may take before the session is declared dead and torn down.
+    ///
+    /// On Wi-Fi this has to be long. `wait-event-and-download` downloads a new frame inside the same
+    /// command, and over the R5's own access point a single JPEG measured 3.5 s median, 12.6 s at the
+    /// 90th percentile and 76 s at worst (Dec 3 2026 shoot). The old flat 8 s cut those downloads
+    /// off, and closing the shell is not free there: the R5 answered every close with an SSDP
+    /// byebye within a quarter of a second and restarted its access point, so the Mac dropped off
+    /// its Wi-Fi and each false timeout cost about a minute offline, 31 times in one day. Waiting
+    /// longer for a slow reply is cheap next to that. A camera that has really gone still shows up,
+    /// either as gphoto2 exiting or as this deadline expiring.
+    private var tetherPollTimeout: TimeInterval {
+        link?.isReviewOnly == true ? 45 : 8
+    }
+
     private func tetherTick() async {
         guard tetherPauseDepth == 0 else { return }
         // If the session is down (idle reset, etc.), transparently bring it back so physical-
@@ -1857,7 +1878,7 @@ actor GPhotoSession {
             let output = try await sendCommand(
                 "wait-event-and-download \(tetherWindow)",
                 doneMarkers: ["gphoto2:", "*** Error"],
-                timeout: 8,
+                timeout: tetherPollTimeout,
                 quiet: true
             )
             let files = CaptureOutput.savedFilenames(in: output)
