@@ -15,6 +15,12 @@ enum NetworkInterfaceScanner {
     /// exactly the state a Mac lands in when directly Ethernet-connected to a camera with no DHCP
     /// server on the link.
     static func linkLocalInterfaces() -> [Interface] {
+        ipv4Interfaces().filter { $0.ipAddress.hasPrefix("169.254.") }
+    }
+
+    /// Every active, non-loopback, multicast-capable IPv4 address this Mac holds — wired, Wi-Fi,
+    /// or a camera's own access point. What SSDP discovery joins the multicast group on.
+    static func ipv4Interfaces() -> [Interface] {
         var result: [Interface] = []
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
@@ -24,7 +30,7 @@ enum NetworkInterfaceScanner {
         while let current = ptr {
             defer { ptr = current.pointee.ifa_next }
             let flags = Int32(current.pointee.ifa_flags)
-            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
+            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0, flags & IFF_MULTICAST != 0,
                   let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET)
             else { continue }
 
@@ -32,7 +38,6 @@ enum NetworkInterfaceScanner {
             guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count),
                               nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let ip = String(cString: hostname)
-            guard ip.hasPrefix("169.254.") else { continue }
 
             result.append(Interface(name: String(cString: current.pointee.ifa_name), ipAddress: ip))
         }

@@ -7,11 +7,34 @@ import CanonTetherCore
 /// with hairline separators — because that shape suits a narrow column of one-line settings far
 /// better than a dense Mac form does. The controls inside stay native, though: real pop-up menus,
 /// system materials and semantic colours, so it still behaves like a Mac app in either appearance.
+/// What the right-hand column shows. Each part can be switched off in Preferences → General, down
+/// to a stripped-down review-only window with no column at all. Hiding a part only hides it: the
+/// camera stays fully usable from its own dials either way.
+enum InspectorLayout {
+    static let cameraSettingsKey = "showCameraSettings"
+    static let scopesKey = "showScopes"
+
+    static var showsCameraSettings: Bool { UserDefaults.standard.object(forKey: cameraSettingsKey) as? Bool ?? true }
+    static var showsScopes: Bool { UserDefaults.standard.object(forKey: scopesKey) as? Bool ?? true }
+    static var showsAssistant: Bool { UserDefaults.standard.object(forKey: ShotAssistant.enabledKey) as? Bool ?? true }
+
+    /// Whether anything on screen reads the camera's settings — the settings list, or the assistant,
+    /// which proposes changes from the body's own choice lists. With neither, polling them is
+    /// traffic the camera has to answer for nothing.
+    static var needsCameraSettings: Bool { showsCameraSettings || showsAssistant }
+    static var isVisible: Bool { showsCameraSettings || showsScopes || showsAssistant }
+}
+
 struct InspectorPanel: View {
     @ObservedObject var viewModel: CameraViewModel
     @ObservedObject var analysis: ShotAnalysisStore
+    let assistant: ShotAssistant
     /// The shot the main viewer is showing — what the scopes and the focus/exposure readout measure.
     let previewURL: URL?
+
+    @AppStorage(InspectorLayout.cameraSettingsKey) private var showCameraSettings = true
+    @AppStorage(InspectorLayout.scopesKey) private var showScopes = true
+    @AppStorage(ShotAssistant.enabledKey) private var showAssistant = true
 
     private var exposureSettings: [CameraSetting] {
         ExposureGrid.exposurePaths.compactMap { path in
@@ -36,22 +59,28 @@ struct InspectorPanel: View {
                 // Settings scroll; the scopes (and the focus/exposure readout above them) stay pinned
                 // to the bottom of the column so they're always on screen — a live read on the shot,
                 // not something to scroll to.
-                settingsList
+                if showCameraSettings || showAssistant {
+                    settingsList
+                } else {
+                    Spacer(minLength: 0)
+                }
 
-                Divider()
+                if showScopes {
+                    if showCameraSettings || showAssistant { Divider() }
 
-                QualityReadout(focus: previewURL.flatMap { analysis.focus[$0] },
-                               exposure: previewURL.flatMap { analysis.exposure[$0] },
-                               highlightClipLimit: ShotAnalysisStore.exposureHighlightClipLimit,
-                               shadowClipLimit: ShotAnalysisStore.exposureShadowClipLimit,
-                               nearWhiteLimit: ShotAnalysisStore.exposureNearWhiteLimit)
-                    .padding(.horizontal, 20)
-                    .padding(.top, 10)
+                    QualityReadout(focus: previewURL.flatMap { analysis.focus[$0] },
+                                   exposure: previewURL.flatMap { analysis.exposure[$0] },
+                                   highlightClipLimit: ShotAnalysisStore.exposureHighlightClipLimit,
+                                   shadowClipLimit: ShotAnalysisStore.exposureShadowClipLimit,
+                                   nearWhiteLimit: ShotAnalysisStore.exposureNearWhiteLimit)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 10)
 
-                ScopesPanel(url: previewURL, layout: ScopeLayout(available: geometry.size),
-                            liveFeed: viewModel.liveViewFeed, isLive: viewModel.isLiveViewOn)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    ScopesPanel(url: previewURL, layout: ScopeLayout(available: geometry.size),
+                                liveFeed: viewModel.liveViewFeed, isLive: viewModel.isLiveViewOn)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                }
             }
             .task(id: previewURL) {
                 if let previewURL { analysis.analyze(previewURL) }
@@ -63,11 +92,18 @@ struct InspectorPanel: View {
     private var settingsList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                if viewModel.settings.isEmpty {
-                    connectingCard
-                } else {
-                    SettingsSection {
-                        rows(exposureSettings + otherSettings, steppers: true)
+                if showAssistant {
+                    AssistantCard(assistant: assistant, isConnected: viewModel.isConnected)
+                }
+                if showCameraSettings {
+                    if viewModel.isReviewOnly {
+                        reviewOnlyCard
+                    } else if viewModel.settings.isEmpty {
+                        connectingCard
+                    } else {
+                        SettingsSection {
+                            rows(exposureSettings + otherSettings, steppers: true)
+                        }
                     }
                 }
             }
@@ -79,7 +115,8 @@ struct InspectorPanel: View {
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("Camera Settings")
+            Text(showCameraSettings && !viewModel.isReviewOnly ? "Camera Settings"
+                 : showAssistant ? "Latest Shot" : showScopes ? "Scopes" : "Review")
                 .font(.system(size: 19, weight: .bold))
             Spacer(minLength: 4)
             Circle()
@@ -110,6 +147,23 @@ struct InspectorPanel: View {
     // No spinner and no "Connecting…" wording here: the header's Live/Offline dot already
     // states the connection, and the capture column's ReconnectBanner already owns the live
     // wait/connect status text — repeating either just adds another "waiting for camera" message.
+    /// Over Wi-Fi the app only receives photos (see `CameraViewModel.isReviewOnly`), so the settings
+    /// list says where the controls are instead of reading them from the camera.
+    private var reviewOnlyCard: some View {
+        SettingsSection(title: "Camera", footer: "Over Wi-Fi this window shows the photos as they arrive. Change settings and take pictures on the camera itself.") {
+            HStack(spacing: 9) {
+                Image(systemName: "wifi")
+                    .foregroundStyle(.secondary)
+                Text("Review only — the camera is in your hands")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 46)
+        }
+    }
+
     private var connectingCard: some View {
         SectionCard {
             HStack(spacing: 9) {
@@ -155,7 +209,7 @@ private struct QualityReadout: View {
             Text("Focus").foregroundStyle(.secondary)
             Text("\(f.score)%").foregroundStyle(tint)
         }
-        .help("Focus confidence — \(f.verdict.label). A sharpness estimate of the in-focus region, not a guarantee.")
+        .help("Focus — \(f.label). How sharp the subject is compared with your recent shots, where 100% is as sharp as you've been getting; an estimate, not a guarantee.")
     }
 
     private func exposureView(_ e: ExposureResult) -> some View {

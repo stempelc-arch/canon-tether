@@ -1,0 +1,140 @@
+#!/usr/local/bin/python3 -I
+# Stand-in for `gphoto2 --shell` talking to a Canon EOS R5 over PTP/IP, for the app rehearsal.
+# Output formats follow gphoto2 2.5.32 source (main.c save_captured_file, actions.c event loop).
+import os, sys, time, re
+STATE = os.environ["FAKE_STATE"]
+def st(name, default=""):
+    try: return open(os.path.join(STATE, name)).read().strip()
+    except FileNotFoundError: return default
+def log(line):
+    with open(os.path.join(STATE, "commands.log"), "a") as f: f.write(line + "\n")
+argv = sys.argv[1:]
+keep_raw = "--keep-raw" in argv
+log("LAUNCH " + " ".join(argv))
+config = {
+  "/main/settings/capturetarget": ["Internal RAM", ["Internal RAM", "Memory card"]],
+  "/main/status/availableshots": [st("shots", "1520"), None],
+  "/main/imgsettings/imageformat": [st("quality", "RAW + Large Fine JPEG"),
+      ["Large Fine JPEG", "Large Normal JPEG", "RAW", "cRAW", "RAW + Large Fine JPEG", "cRAW + Large Fine JPEG"]],
+  "/main/imgsettings/iso": ["400", ["Auto", "100", "200", "400", "800"]],
+  # EVF output device. Over PTP/IP an R5 defaults to the rear screen only and then refuses every
+  # preview (0xA102 Camera Not Ready) until the computer is included — gphoto/gphoto2#356.
+  # libgphoto2 reports Auto power off as a bare number (TEXT); 0 = disabled.
+  "autopoweroff": [st("autopoweroff", "60"), None],
+  "output": ["TFT", ["TFT", "PC", "TFT + PC", "MOBILE", "TFT + MOBILE", "PC + MOBILE", "TFT + PC + MOBILE", "MOBILE2"]],
+}
+counter = int(st("counter", "0"))
+def prompt():
+    sys.stdout.write("gphoto2: {%s} /> " % os.getcwd()); sys.stdout.flush()
+def next_name():
+    global counter
+    counter += 1
+    open(os.path.join(STATE, "counter"), "w").write(str(counter))
+    return "IMG_%04d" % counter
+def write_file(name):
+    with open(name, "wb") as f: f.write(b"\xff\xd8\xff\xe0fake-" + name.encode() + b"\xff\xd9")
+def files_for_shot():
+    q = (st("quality") or config["/main/imgsettings/imageformat"][0]).lower()
+    base = next_name(); out = []
+    if "raw" in q: out.append(base + ".CR3")
+    if "+" in q or "raw" not in q: out.append(base + ".JPG")
+    # With the card as capture target everything shot is on the card, whether or not the Mac hears
+    # about it. Straight to RAM, nothing is.
+    if config["/main/settings/capturetarget"][0] == "Memory card":
+        with open(os.path.join(STATE, "card"), "a") as f:
+            for n in out: f.write(n + "\n")
+    return out
+def card():
+    return [n for n in st("card").split("\n") if n]
+def ls_output(path):
+    # gphoto2 shell `ls`: 20-wide columns, four to a line, folders with a trailing slash.
+    path = path.rstrip("/") or "/"
+    if path == "/": entries = ["store_00020001/"]
+    elif path == "/store_00020001/DCIM": entries = ["100EOSR5/"]
+    elif path == FOLDER: entries = card()
+    elif path in ("/store_00020001",): entries = ["DCIM/"]
+    else: return "*** Error (-108: 'Directory not found') ***"
+    rows = []
+    for i in range(0, len(entries), 4):
+        rows.append("".join("%-20s" % e for e in entries[i:i+4]))
+    return "\n".join(rows)
+FOLDER = "/store_00020001/DCIM/100EOSR5"
+def capture_output(names):
+    lines = []
+    for n in names:
+        lines.append("New file is in location %s/%s on the camera" % (FOLDER, n))
+        if keep_raw and not n.upper().endswith(".JPG"):
+            lines.append("Keeping file %s/%s on the camera" % (FOLDER, n)); log("KEPT " + n); continue
+        write_file(n); lines.append("Saving file as " + n); log("SENT " + n)
+        lines.append("Keeping file %s/%s on the camera" % (FOLDER, n))
+    return lines
+def event_output(names):
+    lines = []
+    for n in names:
+        if keep_raw and not n.upper().endswith(".JPG"):
+            lines.append("FILEADDED %s %s" % (n, FOLDER)); log("KEPT " + n); continue
+        write_file(n); lines.append("Saving file as " + n); log("SENT " + n)
+    return lines
+def duration(arg):
+    m = re.match(r"(\d+)(ms|s)?", arg or "1s")
+    if not m: return 1.0
+    v = int(m.group(1)); return v / 1000.0 if m.group(2) == "ms" else float(v)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line: prompt(); continue
+    cmd, _, arg = line.partition(" ")
+    if cmd != "wait-event-and-download": log("CMD " + line)
+    if cmd == "exit": break
+    if cmd == "summary":
+        print("Camera summary:\nManufacturer: Canon Inc.\nModel: %s\n  Version: 1.1.0\n  Serial Number: 012345678901" % st("model", "Canon EOS R5"))
+    elif cmd == "list-config":
+        for path in config:
+            print(path if path.startswith("/main/") else "/main/settings/" + path)
+    elif cmd == "get-config":
+        entry = config.get(arg)
+        if entry is None:
+            print("*** Error (-2: 'Bad parameters') ***")
+        else:
+            cur, choices = entry
+            print("Label: %s\nReadonly: 0\nType: %s\nCurrent: %s" % (arg.split("/")[-1], "RADIO" if choices else "TEXT", cur))
+            for i, c in enumerate(choices or []): print("Choice: %d %s" % (i, c))
+            print("END")
+    elif cmd == "set-config":
+        path, _, value = arg.partition("=")
+        if path in config: config[path][0] = value
+        else: print("*** Error (-2: 'Bad parameters') ***")
+    elif cmd == "capture-preview":
+        if "PC" not in config["output"][0].split(" + "):
+            log("PREVIEW refused (output %s)" % config["output"][0])
+            print("*** Error (-1: 'Unspecified error') ***\nERROR: Could not capture preview.")
+        else:
+            write_file("capture_preview.jpg"); log("PREVIEW sent")
+            print("Saving file as capture_preview.jpg")
+    elif cmd == "capture-image-and-download":
+        time.sleep(0.4)
+        for l in capture_output(files_for_shot()): print(l)
+    elif cmd == "ls":
+        print(ls_output(arg.strip() or "/"))
+    elif cmd == "get":
+        folder, _, name = arg.strip().rpartition("/")
+        if folder != FOLDER or name not in card():
+            print("*** Error (-108: 'File not found') ***")
+        else:
+            write_file(name); log("FETCHED " + name); print("Saving file as " + name)
+    elif cmd in ("wait-event-and-download", "wait-event") and os.path.exists(os.path.join(STATE, "drop")):
+        # The link goes down; shots taken meanwhile land on the card and are never reported.
+        os.remove(os.path.join(STATE, "drop"))
+        for _ in range(int(st("offline_shots", "3"))): log("OFFLINE " + " ".join(files_for_shot()))
+        log("DROPPED")
+        sys.exit(0)
+    elif cmd in ("wait-event-and-download", "wait-event"):
+        trigger = os.path.join(STATE, "shoot")
+        if os.path.exists(trigger):
+            os.remove(trigger); log("CMD body shutter")
+            print("Waiting for events from camera. Press Ctrl-C to abort.")
+            for l in event_output(files_for_shot()): print(l)
+        else:
+            time.sleep(min(duration(arg.split()[0] if arg else "1s"), 2.0))
+    else:
+        print("*** Error: unknown command in rehearsal: %s ***" % cmd)
+    prompt()

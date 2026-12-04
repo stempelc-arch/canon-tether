@@ -30,15 +30,9 @@ enum PreviewLoader {
         if let cached = cache.object(forKey: keyString as NSString) { return cached }
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-                    continuation.resume(returning: nil); return
-                }
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-                    kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-                    kCGImageSourceCreateThumbnailWithTransform: true
-                ]
-                guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                // Via `ImageThumbnail`, not ImageIO directly: a JPEG's 160×120 EXIF thumbnail
+                // would otherwise be served for any requested size. See that type's comment.
+                guard let cg = ImageThumbnail.load(url, maxPixel: maxPixel) else {
                     continuation.resume(returning: nil); return
                 }
                 let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
@@ -183,12 +177,12 @@ struct ReviewView: View {
     }
 
     private var placeholderSymbol: String {
-        reviewModel.mode == .slideshow ? "flag.slash" : "photo.on.rectangle.angled"
+        "photo.on.rectangle.angled"
     }
 
     private var placeholderText: String {
         if viewModel.captures.isEmpty { return "Photos will appear here as you shoot" }
-        if reviewModel.mode == .slideshow { return "No flagged photos yet" }
+        if reviewModel.mode == .slideshow { return "No photos to show yet" }
         return "Waiting for a photo…"
     }
 
@@ -215,11 +209,19 @@ struct ReviewView: View {
         case .latest:
             return "Latest"
         case .selected:
+            // Comparing a ⌘-clicked set: say where in it the client is, so the operator can tell.
+            let set = viewModel.captures.filter(reviewModel.compareSet.contains)
+            if set.count >= 2, let pinned = reviewModel.clientPinnedURL, let i = set.firstIndex(of: pinned) {
+                return "Selected · \(i + 1) of \(set.count)"
+            }
             return "Selected"
         case .slideshow:
-            let n = reviewModel.flaggedOrdered(in: viewModel.captures).count
+            let n = reviewModel.slideshowOrdered(in: viewModel.captures).count
             guard n > 0 else { return "Slideshow" }
-            return "Slideshow · \(reviewModel.slideshowIndex % n + 1) of \(n)"
+            // Says which set is playing, so the operator knows whether flags are driving it.
+            let which = viewModel.captures.filter(reviewModel.compareSet.contains).count >= 2 ? "selection"
+                : reviewModel.flagged.isEmpty ? "all shots" : "flagged"
+            return "Slideshow · \(which) · \(reviewModel.slideshowIndex % n + 1) of \(n)"
         }
     }
 }

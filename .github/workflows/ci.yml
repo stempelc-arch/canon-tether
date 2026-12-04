@@ -12,9 +12,9 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Show toolchain
         run: swift --version
@@ -29,9 +29,9 @@ jobs:
   # verification is what catches a bundle that would work here and fail on a user's Mac, so it is
   # worth exercising in CI rather than only at release time.
   package:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install gphoto2 (build-time dependency only — it gets embedded)
         run: brew install libgphoto2 gphoto2
