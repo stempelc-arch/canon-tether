@@ -1002,10 +1002,19 @@ actor GPhotoSession {
         ChildProcessRegistry.shared.register(proc)
         try? stdinHandle?.write(contentsOf: "summary\n".data(using: .utf8)!)
 
-        let deadline = Date().addingTimeInterval(Self.readyTimeout)
+        let openedAt = Date()
+        let deadline = openedAt.addingTimeInterval(Self.readyTimeout)
         while Date() < deadline {
             let snapshot = buffer.snapshot()
             if snapshot.contains("Manufacturer:") {
+                // On the Dec 3 2026 Wi-Fi shoot almost every reconnect sat here for exactly ~35 s
+                // with nothing logged, so where that time goes could not be told afterwards. Keep
+                // what the shell printed whenever the handshake is slow.
+                let took = Date().timeIntervalSince(openedAt)
+                if took > 5 {
+                    let before = snapshot.components(separatedBy: "Manufacturer:").first ?? ""
+                    log("connect: handshake took \(String(format: "%.1f", took))s; shell said before it: \(String(before.suffix(400)).debugDescription)")
+                }
                 buffer.clear()
                 await applyCaptureTarget()
                 return true
